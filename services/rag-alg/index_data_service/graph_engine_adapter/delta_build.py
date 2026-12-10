@@ -141,10 +141,14 @@ def _finalize_snapshot(target: str, kb: str, live: List[Dict[str, Any]],
     surviving = [d for d in live if not fence.is_revoked(str(d.get("file_id", "")))]
     fence.save(os.path.join(target, FENCE_FILE))
     sources = _write_sources(target, surviving, engine)
+    entries = sum(len(v) for v in sources.values())
     _write_kb_json(target, kb)
     community = global_report.write(target, [str(d["file_id"]) for d in surviving])
     shas = {name: _file_sha(os.path.join(target, name)) for name in FINAL_FILES}
-    return {"sources": len(sources), "community": community, "shas": shas}
+    # D6（P6-BACKLOG #2）：额外返回 entries（来源条数，含 1:N）与 revoked（撤权 file_id 列表），
+    # 供 delta_build 响应补齐契约 §2.2 的 sources_detail / fence 字段。
+    return {"sources": len(sources), "entries": entries,
+            "revoked": list(fence.revoked.keys()), "community": community, "shas": shas}
 
 
 # --------------------------------------------------------------------------- 模式解析
@@ -342,7 +346,13 @@ def delta_build(req: Any, *, apply_fn: Optional[Callable] = None,
             "pointer": pointer_path(root),
             "dropped_revoked": (out.get("current") or {}).get("dropped_revoked"),
             "community": final["community"], "file_shas": final["shas"],
-            "sources": final["sources"]}
+            # D6（P6-BACKLOG #2）：契约 §2.2 补齐三块。`sources` 保留整数（向后兼容，
+            # 不破坏 Java 侧），新增 `sources_detail{written,entries}` + `fence{generation,revoked}`
+            # + `fallback_reason`（full 时必填、delta 时为 null，禁止静默降级）。
+            "sources": final["sources"],
+            "sources_detail": {"written": True, "entries": final["entries"]},
+            "fence": {"generation": fence.generation, "revoked": final["revoked"]},
+            "fallback_reason": getattr(req, "fallback_reason", None)}
 
 
 def _urls_for_build() -> Dict[str, str]:

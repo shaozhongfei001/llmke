@@ -128,12 +128,17 @@ def _fallback(rows: Sequence[Dict[str, Any]], top_k: int, reason: str,
 
 def rerank(query: str, hits: Optional[Sequence[Any]], *, scorer: Optional[Callable] = None,
            top_k: int = DEFAULT_TOP_K, max_candidates: int = DEFAULT_MAX_CANDIDATES,
-           timeout_s: Optional[float] = None) -> Dict[str, Any]:
+           timeout_s: Optional[float] = None,
+           rel_threshold: Optional[float] = 0.3) -> Dict[str, Any]:
     """对合并后的候选做一次相关性重排并截断。
 
-    `scorer(query, [{"id","text"}, ...]) -> {id: score}` 可注入：真实用 LLM（见 `llm_scorer`），
-    测试用桩。`dropped` = 输入 hits 中未出现在最终结果里的条数（含超出 `max_candidates`
-    未打分、以及被 `top_k` 截断两部分）。
+    `scorer(query, [{"id","text"}, ...]) -> {id: score}` 可注入：真实用 LLM（见 `llm_scorer`）
+    或本地交叉编码器（见 `cross_encoder_scorer`，确定性），测试用桩。
+    `dropped` = 输入 hits 中未出现在最终结果里的条数（含超出 `max_candidates` 未打分、
+    被相对阈值过滤、以及被 `top_k` 截断三部分）。
+
+    `rel_threshold`（T-W1-B3 / HR-07）：top 候选最高分 × rel_threshold 为下界，低于的弱相关
+    候选被过滤（不写死近似 0 的绝对阈值放行弱相关结果）；传 `None`/`0` 关闭相对阈值。
     """
     rows = list(hits or [])
     if not rows:
@@ -173,6 +178,15 @@ def rerank(query: str, hits: Optional[Sequence[Any]], *, scorer: Optional[Callab
                     key=lambda i: (-scores[str(i)], i))
     tail = [i for i in range(len(candidates)) if str(i) not in scores]  # 未打分的排在后面，不丢
 
+    # 相对阈值（T-W1-B3 / HR-07）：top 候选最高分 × rel_threshold 为下界，低于的弱相关候选被过滤。
+    # 未打分候选（tail）不参与阈值过滤（没有分数可判），仍排在已打分候选之后、不丢。
+    below_threshold = 0
+    if ranked and rel_threshold is not None and rel_threshold > 0:
+        floor = scores[str(ranked[0])] * rel_threshold
+        kept = [i for i in ranked if scores[str(i)] >= floor]
+        below_threshold = len(ranked) - len(kept)
+        ranked = kept
+
     ordered: List[Dict[str, Any]] = []
     for i in ranked + tail:
         row = rows[i]
@@ -184,7 +198,8 @@ def rerank(query: str, hits: Optional[Sequence[Any]], *, scorer: Optional[Callab
     final = ordered[:top_k]
     return _pack(final, reranked=True, scores={k: round(v, 6) for k, v in scores.items()},
                  dropped=len(rows) - len(final), reason=RERANKED,
-                 detail=f"参与打分 {len(candidates)} 条，未返回分数 {len(tail)} 条",
+                 detail=(f"参与打分 {len(candidates)} 条，未返回分数 {len(tail)} 条，"
+                         f"低于相对阈值 {below_threshold} 条"),
                  candidates=len(candidates), unscored=len(tail))
 
 
@@ -255,5 +270,56 @@ def llm_scorer(llm_call: Callable[..., str], *, model: Optional[str] = None) -> 
             kwargs["model"] = model
         content = llm_call(messages=messages, **kwargs)
         return _parse_scores(content, {str(c.get("id")) for c in candidates})
+
+    return scorer
+
+
+def cross_encoder_scorer(rerank_url: str, *, model: str = "bge-reranker-v2-m3",
+                         timeout_s: float = 30.0) -> Callable:
+    """用**本地交叉编码器**（bge-reranker-v2-m3，经 18091 `/v1/rerank`）打分。
+
+    T-W1-B3（Review C-3）：替代 `llm_scorer` 的**确定性**路径——交叉编码器同输入同输出，
+    零 LLM 依赖，离线可复现；而 LLM 打分受采样影响非确定。响应 `results[]` 的
+    `index` 即候选下标、`score` 为 sigmoid 相关性分，映射回 `{id: score}`。
+
+    失败（连接/非 200/字段缺失）→ 抛 `ScorerError`，由 `rerank` 回退到 RRF 顺序。
+    """
+    import urllib.request
+    import urllib.error
+
+    def scorer(query: str, candidates: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+        texts = [str(c.get("text") or "") for c in candidates]
+        body = json.dumps({"model": model, "query": query, "documents": texts},
+                          ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(rerank_url, data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise ScorerError(f"cross-encoder HTTP {exc.code}") from exc
+        except Exception as exc:  # noqa: BLE001 - 网络/解析失败一律回退
+            raise ScorerError(f"cross-encoder 调用失败: {type(exc).__name__}: {exc}") from exc
+
+        results = payload.get("results")
+        if not isinstance(results, list):
+            raise ScorerError(f"cross-encoder 响应缺 results 列表: {type(results).__name__}")
+        allowed = {str(c.get("id")) for c in candidates}
+        scores: Dict[str, float] = {}
+        for item in results:
+            if not isinstance(item, dict):
+                raise ScorerError(f"results 项不是对象: {type(item).__name__}")
+            idx = str(item.get("index"))
+            if idx not in allowed:
+                raise ScorerError(f"cross-encoder 返回了候选集合之外的下标：{idx}")
+            raw = item.get("score", item.get("relevance_score"))
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ScorerError(f"下标 {idx} 的分数不是数：{raw!r}")
+            if raw != raw or raw in (float("inf"), float("-inf")):
+                raise ScorerError(f"下标 {idx} 的分数非法：{raw!r}")
+            scores[idx] = float(raw)
+        if not scores:
+            raise ScorerError("cross-encoder 未给出任何分数")
+        return scores
 
     return scorer

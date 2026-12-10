@@ -1,0 +1,3 @@
+# R1-L5 交接（T-W1-C2）
+
+- T-W1-C2 VERIFIED，见 EVIDENCE.md 与 TASKS.yaml。

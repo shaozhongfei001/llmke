@@ -86,3 +86,86 @@ def is_patched() -> Optional[bool]:
         return None
     fn: Optional[Callable] = getattr(hp_mod, "text_processing", None)
     return fn is cjk_text_processing
+
+
+def incremental_add_synonymy_edges(self):
+    """增量 synonymy 边：只对**新实体**做 KNN（新实体 vs 全量实体），双向加边。
+
+    T-W0-A2 实测：上游 `add_synonymy_edges` 的 docstring 声称"只在新插入短语节点与全量
+    节点间建边以降低增量成本"，但实现却是 `query_ids == key_ids == 全量实体` 的 O(N²)
+    暴力 KNN——增量 1 个新实体也不省。这是"增量图更新"缺失的那一半。
+
+    本补丁把 KNN 的 query 集收窄为「图里还没有的新实体」，key 集保持全量：
+    - 新实体 × 全量实体 = O(M·N)（M=新增实体数），小增量大库时收益显著；
+    - 双向加边（(新,邻) + (邻,新)），保证 synonymy 边对称——上游靠"全量对称遍历"
+      天然对称，增量只遍历新实体就必须显式补反向边，否则旧实体 → 新实体的边缺失。
+
+    正确性：`add_fact_edges`/`add_passage_edges` 本就只处理新 chunk，`add_new_nodes`/
+    `add_new_edges` 本就增量追加，所以图构建链路里唯一全量的是 synonymy KNN；把这一环
+    改增量后，整条「增量抽取 + 增量图更新」闭环。
+    """
+    import logging
+    import re
+
+    from hipporag.utils.embed_utils import retrieve_knn
+
+    logger = logging.getLogger("hipporag.HippoRAG")
+
+    self.entity_id_to_row = self.entity_embedding_store.get_all_id_to_rows()
+    all_entity_keys = list(self.entity_id_to_row.keys())
+
+    if "name" in self.graph.vs.attribute_names():
+        existing_nodes = set(self.graph.vs["name"])
+    else:
+        existing_nodes = set()
+    new_entity_keys = [k for k in all_entity_keys if k not in existing_nodes]
+
+    if not new_entity_keys:
+        logger.info("No new phrase nodes; skip synonymy KNN (incremental).")
+        return
+
+    logger.info(f"Incremental synonymy KNN: {len(new_entity_keys)} new / "
+                f"{len(all_entity_keys)} total phrase nodes.")
+
+    new_embs = self.entity_embedding_store.get_embeddings(new_entity_keys)
+    all_embs = self.entity_embedding_store.get_embeddings(all_entity_keys)
+    query_node_key2knn_node_keys = retrieve_knn(
+        query_ids=new_entity_keys,
+        key_ids=all_entity_keys,
+        query_vecs=new_embs,
+        key_vecs=all_embs,
+        k=self.global_config.synonymy_edge_topk,
+        query_batch_size=self.global_config.synonymy_edge_query_batch_size,
+        key_batch_size=self.global_config.synonymy_edge_key_batch_size)
+
+    for node_key in new_entity_keys:
+        entity = self.entity_id_to_row[node_key]["content"]
+        if len(re.sub("[^A-Za-z0-9]", "", entity)) <= 2:
+            continue
+        nns = query_node_key2knn_node_keys[node_key]
+        num_nns = 0
+        for nn, score in zip(nns[0], nns[1]):
+            if score < self.global_config.synonymy_edge_sim_threshold or num_nns > 100:
+                break
+            nn_phrase = self.entity_id_to_row[nn]["content"]
+            if nn != node_key and nn_phrase != "":
+                self.node_to_node_stats[(node_key, nn)] = score
+                self.node_to_node_stats[(nn, node_key)] = score  # 双向，保证对称
+                num_nns += 1
+
+
+def install_incremental_synonymy_edges() -> dict:
+    """把增量 synonymy 边补丁装到 `HippoRAG` 类（**显式偏离上游**，需记录）。
+
+    注意：`import hipporag.HippoRAG as X` 拿到的是**类**（包 __init__ 里重名导出），
+    必须走 sys.modules 才能拿到真正的模块命名空间（与 cjk 补丁同因）。
+    """
+    import sys
+
+    hp_mod = sys.modules.get("hipporag.HippoRAG")
+    if hp_mod is None or not hasattr(hp_mod, "HippoRAG"):
+        # 尚未 import；此时 monkeypatch 无意义，等引擎实例化时（已 import）再装
+        return {"patched": [], "note": "hipporag.HippoRAG 尚未加载，跳过"}
+    hp_mod.HippoRAG.add_synonymy_edges = incremental_add_synonymy_edges
+    return {"patched": ["hipporag.HippoRAG.HippoRAG.add_synonymy_edges"],
+            "note": "显式偏离上游：synonymy KNN 从全量 O(N²) 改为增量 O(M·N)，双向加边"}

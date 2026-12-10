@@ -1,0 +1,33 @@
+schema_version: 2
+baseline_version: 1.1.1
+loop_id: R2-L5
+kind: diagnostic
+objective:
+- T-W2-D4 W2 pk 迁移影子双写（Review D-4）（已完成，见 EVIDENCE.md）
+scope:
+  write_paths:
+  - docs
+  - tests
+  - loops
+  - services
+  - platform
+  - scripts
+  forbidden:
+  - 手改 generated
+  - 直接修改验收状态
+  - 无批准的生产数据变更
+required_blockers: []
+reuse_assets: []
+implementation_principals:
+- data-owner
+tech_lead_principal: tech-lead
+allowed_holders:
+- tech-lead
+- data-owner
+- qa-external
+gates: []
+repair_policy:
+  max_iterations_per_gate: 3
+  on_exhausted: STOP; retain failures, TL approves revised wave/new loop
+exit_criteria:
+- T-W2-D4 交付物落盘 + TASKS.yaml 置 VERIFIED

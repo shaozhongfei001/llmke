@@ -69,3 +69,27 @@ def test_health_does_not_leak_secrets(clean_env):
     for key in ("SECRET", "PASSWORD", "TOKEN"):
         assert key not in text.upper()
     assert os.environ.get("LLMKE_ES_BASE_URL") is None
+
+
+def test_health_graph_api_reports_bound_value_not_live_env(clean_env):
+    """D5（P6-BACKLOG #1）：/health 报「闭包实际绑定值」，热更 env 后不变（不重读 env 骗人）。
+
+    旧实现 `/health` 每次请求重读 `os.environ`，热更后 health 报新值、实际仍用旧值；
+    修法是把绑定值存 `app.state.bound_graph_api`，health 读它。
+    """
+    clean_env.setenv("LLMKE_V2_GRAPH_API", "http://graph:18094")
+    # 默认构建：启动时读 env 一次绑定进闭包
+    client = TestClient(S.create_app())
+    assert client.get("/health").json()["graph_api"] == "http://graph:18094"
+    # 热更 env：health 仍报启动时绑定值（= 闭包实际使用的值），不读新 env
+    clean_env.setenv("LLMKE_V2_GRAPH_API", "http://changed:9999")
+    assert client.get("/health").json()["graph_api"] == "http://graph:18094"
+
+
+def test_health_graph_api_injected_service_reports_none_not_env(clean_env):
+    """D5 反例：注入 service（无 bound_graph_api）时 health 如实报 None，不重读 env 伪装成某值。"""
+    clean_env.setenv("LLMKE_V2_GRAPH_API", "http://graph:18094")
+    client = TestClient(S.create_app(service=object()))
+    assert client.get("/health").json()["graph_api"] is None
+    clean_env.setenv("LLMKE_V2_GRAPH_API", "http://changed:9999")
+    assert client.get("/health").json()["graph_api"] is None

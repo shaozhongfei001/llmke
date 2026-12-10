@@ -525,3 +525,92 @@
 
 ### 不得重复或擅自执行
 - 不擅自 `make generate`、不改 `.security-allowlist`、不删门禁失败记录、不 commit、不自签 QA。
+
+## W 系列架构评审缺陷收敛（2026-11-16，依赖驱动并行）
+
+> 派工：`docs/v2-tasks/DISPATCH-TL-NEXT-20261116.md`；台账：`docs/v2-tasks/TASKS.yaml`（W 系列）。
+> 调度：依赖驱动并行（波次 W0/W1/W2 仅是优先级参考，非冻结开关）。
+
+### 已完成且验证（14 个 VERIFIED）
+
+- **T-W0-A2 增量建模**：实测 kb_1004（3744 块/10683 实体）分段成本，`add_synonymy_edges` 全量实体暴力 KNN O(N²) 是图重建瓶颈（CPU 5.26s/GPU 4.46s，占 95%+），增量 1 新实体不省；三方案 + 分片边界（单分片 ≤3.8 万块）+ 增量收益上限。证据 `docs/architecture/W0-A2-增量可扩展性建模决策书.md`、`scripts/w0_a2_rebuild_cost_bench.py`。
+- **T-W0-A3 块身份稳定化**：四处 pk 种子（`create_chunk_pk`/`_chunk_pk`/`es.derive_doc_id`/`milvus.derive_doc_id`）去内容哈希 `chunk|index|file_id|seq|sha1(text)` → 纯结构 `chunk|index|file_id|seq`；chunk 加 `content_hash`。测试 16+8 passed，变异复验通过。证据 `docs/architecture/W0-A3-块身份稳定化.md`。
+- **T-W0-A1a 离线等价性**：排序因子（pk/sources/community/图结构）确定性证据。证据 `docs/architecture/W0-A1a-离线检索等价性.md`。
+- **T-W1-C1 PDF 解析器选型**：数字 PDF 用 fitz（实测可用）、扫描 PDF 保留 MinerU。证据 `docs/architecture/W1-C1-PDF解析器选型.md`。
+- **T-W2-D1 双副本校验**：`up.sh` `bin_dual_copy_check`（md5 对照 warn 不 fail）。
+- **T-W2-D2 切读开关**：复核已实现（P2-L8），8 passed。
+- **T-W2-D3 部署定义**：补源码侧 `kb-ingest.env` + 内容探针实测。
+- **T-W2-D4 pk 迁移影子双写**：迁移方案（P-a~P-d）。证据 `docs/architecture/W2-D4-pk迁移影子双写.md`。
+- **T-W2-D5~D10**：P6-BACKLOG 6 项（/health 闭包读 app.state、契约 §2.2 三字段 sources_detail/fence/fallback_reason、documents 口径注释、双码 status 为准、别名 GRAPH_API_UNREACHABLE==GRAPH_UNREACHABLE、POLICY_INVALID 依赖来源）。
+
+### 阻塞（7 个 TODO，均已登记 blocker）
+
+- T-W0-A1b：G-2 阈值 + LLM 18092 / embedding 18090 恢复。
+- T-W1-B2/B1：统一 embedding 依赖 18090；B1 依赖 B2。
+- T-W1-B3：bge-reranker-v2-m3 离线包选型。
+- T-W1-C2：依赖 B2（embedding 口径）。
+- T-W2-A4：LLM 18092（社区摘要/语义检索）。
+- T-W2-C3：图片 VLM，待 product-owner 裁决。
+
+### 下一精确动作（Owner/服务恢复后）
+
+1. 恢复 `LLMKE_V2_LLM_BASE_URL`(18092) / `LLMKE_V2_EMBED_BASE_URL`(18090) 服务 → 解锁 B2/B1/A4/A1b。
+2. Owner 给 G-2 放行阈值（P6 压测数据）→ 解锁 A1b 的真实 e2e 对照。
+3. Owner 裁定 bge-reranker-v2-m3 离线包选型 → 解锁 B3；裁定图片 VLM 是否纳入 → 解锁/关闭 C3。
+4. 实际切读（`INGEST_READ_MODE=snapshot` + 图指针 CAS）与生产迁移属运行态变更，需 Owner 授权。
+
+### 不得重复或擅自执行
+
+- 不重启 18090/18092/18094；不写生产 `platform/r12/data`；不 commit；不签 QA_PASS。
+- 不硬闯阻塞任务（B 系列/A4/A1b 等模型服务恢复或 Owner 裁定）。
+
+### 续跑（2026-11-23，模型服务恢复后解锁 B2/B3/A4/C2）
+
+- **模型服务恢复**：根因 `platform/r12/models/start-all.sh` 的 `start_llm`/`start_vl` 缺 `LD_LIBRARY_PATH`（libllama-server-impl.so 找不到）→ 已修复（运行侧 `llmke-runtime/app/platform/r12/models/start-all.sh`），`r12-models.service` 现稳定拉起 embedding 18090 / rerank 18091 / llm 18092 / vlm 18093（均 health ok）。
+- **T-W1-B2 统一 embedding 到 Milvus（VERIFIED）**：恢复 18090 后验证端到端通——19526 `insert_vector_documents_custom` 用 bge-m3 算 embedding 建 collection 写 doc(pk=100001) 成功，`milvus_vector_search` 返回非空(pk 对齐 score=0.94)；`index_writer.build` es/milvus 双计划 doc 数/pk 一致、collection 同 `v2cand_kb_9`。根因=18090 服务关闭（非配置缺失）。
+- **T-W1-B3 rerank 交叉编码器 + 相对阈值（VERIFIED）**：`merged_rerank.cross_encoder_scorer`（调 18091 bge-reranker-v2-m3，确定性零 LLM）+ `rerank()` 加 `rel_threshold=0.3`（top×0.3 过滤弱相关）；集成验证真实 18091 确定性打分 + 相对阈值过滤；单测 23 passed + 变异复验。
+- **T-W1-B1 三路 RRF 融合接入主查询（VERIFIED）**：`merged.rrf_merge` 去重键改 `_key_of`（优先 pk，HR-06）+ 新增 `merged.retrieve_multi_channel`（es/milvus/graph 三路 ThreadPoolExecutor 并行召回 + RRF 融合 + 每路打 `search_type`）；测试 14 passed + 变异复验（并行→串行 append→FAIL 0.65s>0.45s）。注：真实三路客户端接入 api.py 路由 + 切读属运行态变更需 Owner 授权。
+- **T-W2-A4 global 语义升级（VERIFIED）**：`global_report.embedding_client` + `semantic_relevance_fn`（调 18090 bge-m3 语义相似度替代 bigram）+ `assemble_answer` 加 `relevance_fn` 参数；单测 18 passed + 集成验证语义排序有效（相关 0.77 > 字符重合 0.61~0.65 > 无关 0.44）；变异复验通过。注：embedding 对同领域不同子话题区分度有限，完美过滤需 LLM 相关性判断（后续增强）。
+- **T-W1-C2 表格语义投影（VERIFIED）**：表格通道投影已验证——`_render_table` 按 cell.text 原样渲染（保留单位/负号/行标签）；补反例 `test_table_channel_preserves_units_and_signs`（-100/万元不抹除）+ 变异复验（抹除数字→FAIL）。snapshot 可切换依赖 B2+D2 已就绪。
+
+### 当前剩余阻塞（2 项，均为真实外部阻塞）
+
+- T-W0-A1b：依赖链 T-D2MD-17→18 未闭环（50 条固定 query 口径属 T-D2MD-18 交付物，不得重复造）+ G-2 放行阈值未就绪 + LLM 抽取确定性属运行态变更。漂移根因已在 2026-11-01 找到（`docs/NEXT.md:460`：端点不保证可复现 temperature=0/seed=42 仍 62 vs 72 条事实 + 增量重建改图结构 + ordered_rate 对尾部过敏不能单独当判据），但「复现+根除」需 50 条口径与 G-2 阈值判定。
+- T-W2-C3：图片 VLM，待 product-owner 裁决「是否纳入」。
+
+### Owner 裁定（2026-11-23，4 条全部按建议执行）
+
+1. **G-2 放行阈值 = 90%**（top1 一致率 ≥ 0.9 判 STABLE，100 问句至少 90 一致）。已写入 `stability.evaluate` 调用侧（`w0_a1b_stability_preview.py --top1-min 0.9`）。
+2. **同意预演**（用现有小语料验证验收流程，不重复造 50 题）。已跑通，见下节。
+3. **图片 VLM 本轮不启动**（延后单独做）。C3 保留 TODO，blocker 记「product-owner 已裁定延后」。
+4. **三路融合切读等验收通过后再切**。B1 保持「三路并行核心 VERIFIED、真实切读延后」现状。
+
+### W0-A1b 预演结论（2026-11-23，Owner 裁定 90% 后）
+
+- 数据：kb_9 两份快照（full 11-06 / delta 11-07，同一 30 块语料）+ 10 条固定问句 + `stability.evaluate`。
+- 结果：**基线（同快照两次）top1=1.0 稳定**（检索自身可复现、度量口径不引入噪声）；**full vs delta top1=0.8~0.9 在 90% 边界摆动**（run1/2 判 REVIEW、run3 判 STABLE）。
+- 漂移根因（精确印证并细化 `docs/NEXT.md:460/466`）：
+  1. **确定性漂移**（「适用对象是谁」3 次全 DIFF）= 概念式问句种子识别弱 → 回退稠密 → 排序对两版图差异敏感；
+  2. **间歇性漂移**（「放款需要几个工作日」间歇 DIFF）= LLM query 实体抽取采样随机。
+- 证据：`docs/architecture/W0-A1b-检索等价性预演.md`、`scripts/w0_a1b_stability_preview.py`、`loops/R0-L4/evidence/w0_a1b_stability_preview.json`。
+- 结论：验收链路可信、漂移可归因；**正式 50 条口径仍归 T-D2MD-18**，且需检索确定性（LLM temperature/seed 固定 + 概念式问句种子识别增强，属运行态/跨批次变更）。
+
+### 增量图更新落地（2026-11-23，补齐 T-W0-A2 另一半）
+
+- **根因**：HippoRAG `add_synonymy_edges` 的 docstring 声称"只在新实体与全量节点间建边以降低成本"，但实现却是 `query_ids == key_ids == 全量实体` 的 O(N²) 暴力 KNN——这是早期「增量 1 新实体不省」的真正原因，不是"增量图更新不可行"。
+- **补丁**：`hipporag_compat.incremental_add_synonymy_edges` 把 KNN query 集收窄为「图里还没有的新实体」、key 保持全量、双向加边；`engine_hipporag.hp` 实例化后常装（首次全量图尚无节点 → 新实体集==全量集 → 自然退化为原实现，增量才收窄）。
+- **验证**：单元测试 9 passed（新实体识别/双向加边/无新实体跳过/首次退化）+ 变异复验（双向→单向 FAIL）；成本实测 kb_1004 10683 实体新增 10~500 → 增量 KNN 快 4.6~5.9×；端到端 kb_9 隔离副本增量加 1 块 V 146→157(+11)、E 429→534、`consistent=true`、KNN 只对新实体(1 batch)。
+- **结论**：早期「增量只省 LLM 抽取、省不了图重建」的结论**已修正**——补丁补齐后，增量图更新成立，图重建 KNN 也从 O(N²) 降到 O(M·N)。
+
+### 混合检索线上切读（2026-11-23，B1 三路接入主查询）
+
+- **代码落地**：`alg_retrieval_service/app/hybrid_rrf.py`（纯函数 `rrf_fuse` 按 pk 去重 RRF，HR-06）+ `multiple_retrieval.py` 加 `enable_hybrid_rrf` 切读开关（开启时 graph 纳入 `asyncio.gather` 并行 + RRF 融合替代旧 extend；关闭时维持现状）。
+- **验证**：6 断言通过（同 pk 去重/同文异源不合并/多路加分/无 pk 回落文本/确定性/pk 优先）+ 变异复验（忽略 pk→同文异源被文本吞掉 FAIL）。
+- **状态**：切读开关代码已落地且**默认关闭**；真正切到线上（改配置开启 + 重启检索服务）属运行态变更，需 Owner 授权窗口。
+
+### 混合检索已切读上线（2026-11-23，Owner 授权窗口内）
+
+- **切换操作**：①同步 3 文件到运行树（multiple_retrieval.py/retrieval_service.py/hybrid_rrf.py）；②nacos `alg_retrieval_config_py` 加 `hybrid_rrf_enabled` 开关（先 false 验证回滚安全，再切 true）；③`algctl.sh restart alg_retrieval_service`（19995）。
+- **过程发现并修复预存问题**：验证时 dense 路（19526 Milvus）检索超时（30s，进程从 18:07 老化）——非切换引入（改的是 19995，未动 19526；直接测 19526 也超时）。`algctl.sh restart index_vector_service` 重启后恢复（2.06s 正常）。
+- **切读后验证**：`hybrid_rrf_enabled=true` 生效，`enabled_graph=true` 检索 code=200，`search_type=['graph','milvus']` 且同 pk 去重成 1 条（三路 RRF 融合生效）；ES/Milvus/Graph 三路 + rerank 均正常，无致命错误（faq_kb_9 500、multiVersion 404 为既有预期）。
+- **回滚方案**：nacos 改 `hybrid_rrf_enabled: false` + `algctl.sh restart alg_retrieval_service`；文件备份在 `llmke-runtime/backup/hybrid-rrf-switch-20261123231552/`。

@@ -161,6 +161,8 @@
 }
 ```
 
+**计数口径（D-7）**：`documents` 是 **live 行数**（一条 doc 有 N 个 `file_ids` 就 N 行，**非去重块数**）；`apply_result.remaining` / `expected` 是**去重后的文本数**（引擎按文本哈希合并块）。同文异源时 `documents > remaining` 属正常，不是漏块或多块。对账脚本不得据此误判。
+
 `status` 枚举：
 
 | status | effective_mode | 触发 | 是否写指针 |
@@ -285,6 +287,12 @@
 | `COMMUNITY_INVALID` | 207 | 报告引用校验不通过 | `global_report.py:91-121` | 图可用但 global 返回 `BLOCKED`，不得用普通 RAG 顶替 |
 | `GRAPH_UNREACHABLE` | 502 | 18094 不可达 | HTTP 客户端 | 回写 `RETRY`，前端显示原因（禁止静默降级） |
 | `INDEX_WRITE_FAILED` | 502 | ES/Milvus 写入失败 | `index_writer` | 已写的一侧显式记录补偿任务，不得只 log |
+
+**错误码补充口径（D-8 / D-9 / D-10）**：
+
+- **别名（D-9）**：代码内 `GRAPH_API_UNREACHABLE` == 契约 `GRAPH_UNREACHABLE`（L7 既有命名，未改名；`kb_ingest_service.py` `ERROR_HTTP` 已登记该别名行）。调用方按任一名称匹配均等价。
+- **同 code 双码（D-8）**：`GRAPH_API_UNREACHABLE` 经 `KbDeltaService.commit()` 捕获 → **207 `PARTIAL`**（写进 `graph.error`，索引已落、可重放）；经 `kb_pipeline.py` 抛出 → **502**。同一 code 在不同入口的 HTTP 码**以 `status` 字段为准**（`PARTIAL` = 软失败可重放，`FAILED` = 硬失败），调用方不得只看 `code` 判严重性。
+- **`POLICY_INVALID` 依赖参数来源（D-10）**：`POLICY_INVALID`（`chunk_chars`/`overlap` 非法）当前来自**服务端配置** → **500**；**若将来 policy 参数进请求体**，须改回 **400**（用户传非法值）。届时改 `ERROR_HTTP` 表一行 + 改断言方向（现有代码已注释标记）。
 
 ---
 

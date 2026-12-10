@@ -309,15 +309,22 @@ def create_app(consume=None, service=None) -> FastAPI:
     `consume` / `service` 都是注入缝：`service` 优先（P4-L12 起的编排入口），
     `consume` 保留给旧调用方/测试（等价于 `service.run` 的简化替身）。
     """
+    # D5（P6-BACKLOG #1）：/health 报的 graph_api 必须是「闭包实际绑定值」，不是每次重读 env。
+    # _build_service 启动时把 graph_api 绑进 _delta_runner/_fence_revoke 闭包；若 /health 重读 env，
+    # 热更新/测试注入时会出现「health 报新值、实际用旧值」——恰在最需要诚实的场景骗人。
+    bound_graph_api = None
     if service is None:
-        service = _build_service()
+        bound_graph_api = os.environ.get("LLMKE_V2_GRAPH_API", K.GRAPH_API_DEFAULT)
+        service = _build_service(graph_api=bound_graph_api)
         service_is_default = True
     else:
         service_is_default = False
+        bound_graph_api = getattr(service, "bound_graph_api", None)
     runner = consume
     app = FastAPI(title="LLMKE KB Ingest", version=SCHEMA)
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                        allow_headers=["*"])
+    app.state.bound_graph_api = bound_graph_api
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -338,7 +345,7 @@ def create_app(consume=None, service=None) -> FastAPI:
             "status": "ok" if ready else "degraded",
             "write_targets": targets,
             "store_root": _store_root(),
-            "graph_api": os.environ.get("LLMKE_V2_GRAPH_API", K.GRAPH_API_DEFAULT),
+            "graph_api": app.state.bound_graph_api,
             "doc2md_lock": os.environ.get("LLMKE_DOC2MD_LOCK"),
             "doc2md_config": os.environ.get("LLMKE_DOC2MD_CONFIG"),
             "wired": ["POST /kb/ingest"],

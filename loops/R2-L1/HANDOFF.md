@@ -1,0 +1,3 @@
+# R2-L1 交接（T-W2-A4）
+
+- T-W2-A4 VERIFIED，见 EVIDENCE.md 与 TASKS.yaml。

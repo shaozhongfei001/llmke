@@ -21,6 +21,7 @@
 """
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from .partition import resolve
@@ -42,11 +43,29 @@ def _source_keys(hit: Any) -> List[str]:
                    if isinstance(s, dict) and s.get("file_id")})
 
 
+def _key_of(hit: Any) -> str:
+    """RRF 去重键：**优先 pk**（HR-06：按稳定 pk 去重，禁止按文本精确匹配），
+    无 pk 时回落到文本 sha256（向后兼容旧调用方）。
+
+    T-W0-A3 已把 pk 稳定为纯结构种子（`chunk|index|file_id|seq`），同文异源不同 pk、
+    改内容不换 pk，所以 pk 是跨路可比、且不因文本微差而分裂的正确去重键。
+    """
+    if isinstance(hit, dict):
+        pk = hit.get("pk")
+        if pk is None:
+            meta = hit.get("metadata")
+            if isinstance(meta, dict):
+                pk = meta.get("pk")
+        if pk is not None and pk != "":
+            return f"pk:{pk}"
+    return "text:" + hashlib.sha256(_text_of(hit).encode("utf-8")).hexdigest()
+
+
 def rrf_merge(ranked_lists: Sequence[Sequence[Any]], *, k: int = DEFAULT_RRF_K,
               top_k: Optional[int] = None) -> List[Dict[str, Any]]:
-    """把多路召回按 RRF 融合。去重键是**归一化后的文本**（同一内容在多个范围都会出现）。
+    """把多路召回按 RRF 融合。去重键按 `_key_of`（优先 pk，回落文本）。
 
-    平手时按文本 sha256 排序：融合结果必须可复现，否则"谁排第一"每次不同，
+    平手时按去重键排序：融合结果必须可复现，否则"谁排第一"每次不同，
     灰度对比与排查都做不了。
     """
     scores: Dict[str, float] = {}
@@ -57,7 +76,7 @@ def rrf_merge(ranked_lists: Sequence[Sequence[Any]], *, k: int = DEFAULT_RRF_K,
             text = _text_of(hit)
             if not text:
                 continue
-            key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            key = _key_of(hit)
             scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
             picked.setdefault(key, hit)
             seen_in.setdefault(key, []).append(idx)
@@ -116,3 +135,43 @@ def retrieve_merged(scopes: Iterable[str], *, root: str,
             "scopes_missing": missing, "errors": errors,
             "per_scope": len(ranked), "reason": reason,
             "passed": bool(merged)}
+
+
+def retrieve_multi_channel(channels: Dict[str, Callable[[str, int], Sequence[Any]]], *,
+                           query: str, top_k: int = 5, rrf_k: int = DEFAULT_RRF_K,
+                           channel_k: Optional[int] = None) -> Dict[str, Any]:
+    """三路（es=lexical / milvus=dense / graph=hipporag）**并行**召回 + RRF 融合。
+
+    T-W1-B1 主查询融合：三路分散在三个后端（es/milvus/图引擎），必须并发调用，
+    不能串行 append——串行会把三路延迟线性叠加到请求尾延迟上。
+
+    - 并行：线程池并发提交，结果按提交顺序归集（不是 for 循环阻塞 append）；
+    - 标记：每路命中打 `search_type`（es/milvus/graph），供上层核对三路都出结果；
+    - 去重：`rrf_merge` 按 `_key_of`（优先 pk）去重，同 pk 不重复（HR-06）。
+
+    单路失败不影响其它路（记录 errors，继续融合）；全部失败 → `passed=False`。
+    """
+    channel_k = channel_k or top_k
+    names = list(channels)
+    ranked: List[List[Any]] = []
+    used, errors = [], []
+    with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+        futures = {n: pool.submit(fn, query, channel_k) for n, fn in channels.items()}
+        for n in names:
+            try:
+                hits = futures[n].result()
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"channel": n, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            rows = []
+            for h in (hits or []):
+                rec = dict(h) if isinstance(h, dict) else {"text": str(h or "")}
+                rec["search_type"] = n
+                rows.append(rec)
+            if rows:
+                ranked.append(rows)
+                used.append(n)
+    merged = rrf_merge(ranked, k=rrf_k, top_k=top_k) if ranked else []
+    return {"schema": SCHEMA, "query": query, "hits": merged,
+            "hit_count": len(merged), "channels_used": used,
+            "channels": names, "errors": errors, "passed": bool(merged)}

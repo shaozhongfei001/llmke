@@ -54,9 +54,11 @@ def test_scorer_exception_falls_back_to_rrf_and_is_not_empty():
 
 
 def test_missing_id_is_kept_after_scored_ones():
+    # rel_threshold=None：本用例只盯「漏答候选不丢」，不测相对阈值（相对阈值有专属用例）
     hits = rrf_hits("甲", "乙", "丙")
     out = merged_rerank.rerank("问题", hits,
-                               scorer=by_index({"0": 0.1, "1": 0.9, "2": None}), top_k=3)
+                               scorer=by_index({"0": 0.1, "1": 0.9, "2": None}),
+                               top_k=3, rel_threshold=None)
     assert out["reranked"] is True
     assert [h["text"] for h in out["hits"]] == ["乙", "甲", "丙"]   # 漏答的丙排在后面，不丢
     assert out["unscored"] == 1
@@ -185,3 +187,99 @@ def test_llm_scorer_error_propagates_as_fallback_not_empty():
     out = merged_rerank.rerank("问题", hits, scorer=scorer, top_k=2)
     assert out["reason"] == "SCORER_ERROR" and out["hits"]
     assert [h["text"] for h in out["hits"]] == ["甲", "乙"]
+
+
+# ---------------------------------------------------------------- T-W1-B3 交叉编码器 + 相对阈值
+def test_relative_threshold_filters_weak_candidates():
+    """T-W1-B3 / HR-07：top 最高分 ×0.3 以下的弱相关候选被过滤，不写死近似 0 阈值。"""
+    hits = rrf_hits("强相关", "中等", "弱相关")
+    scorer = by_index({"0": 0.9, "1": 0.5, "2": 0.1})   # floor = 0.9*0.3 = 0.27
+    out = merged_rerank.rerank("问题", hits, scorer=scorer, top_k=3, rel_threshold=0.3)
+    assert [h["text"] for h in out["hits"]] == ["强相关", "中等"]   # 0.1 < 0.27 被过滤
+    assert "低于相对阈值 1 条" in out["detail"]
+    assert out["dropped"] == 1
+
+
+def test_relative_threshold_disabled_when_none_or_zero():
+    hits = rrf_hits("强相关", "弱相关")
+    scorer = by_index({"0": 0.9, "1": 0.1})
+    out = merged_rerank.rerank("问题", hits, scorer=scorer, top_k=3, rel_threshold=None)
+    assert len(out["hits"]) == 2                                 # 关闭阈值 → 不过滤
+    out2 = merged_rerank.rerank("问题", hits, scorer=scorer, top_k=3, rel_threshold=0)
+    assert len(out2["hits"]) == 2
+
+
+def test_cross_encoder_scorer_parses_results(monkeypatch):
+    """T-W1-B3：cross_encoder_scorer 把 18091 的 results[] 映射回 {id: score}。"""
+    import json
+    import urllib.request
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"results": [
+                {"index": 0, "score": 0.93},
+                {"index": 1, "relevance_score": 0.11},
+            ]}).encode("utf-8")
+
+    calls = {}
+
+    def fake_urlopen(req, timeout):
+        calls["url"] = req.get_full_url()
+        calls["body"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    scorer = merged_rerank.cross_encoder_scorer("http://127.0.0.1:18091/v1/rerank")
+    got = scorer("授信额度", [{"id": "0", "text": "授信五亿"}, {"id": "1", "text": "无关"}])
+    assert got == {"0": 0.93, "1": 0.11}
+    assert calls["url"] == "http://127.0.0.1:18091/v1/rerank"
+    assert calls["body"]["documents"] == ["授信五亿", "无关"]
+
+
+def test_cross_encoder_scorer_unknown_index_is_error(monkeypatch):
+    """cross-encoder 返回候选集合外的下标 → ScorerError（不猜、不忽略）。"""
+    import json
+    import urllib.request
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"results": [{"index": 7, "score": 0.9}]}).encode("utf-8")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: FakeResp())
+    scorer = merged_rerank.cross_encoder_scorer("http://127.0.0.1:18091/v1/rerank")
+    with pytest.raises(ScorerError):
+        scorer("q", [{"id": "0", "text": "t"}])
+
+
+def test_cross_encoder_is_deterministic_same_input_same_output(monkeypatch):
+    """T-W1-B3 反例：交叉编码器同输入同输出（确定性），区别于 LLM 采样非确定。"""
+    import json
+    import urllib.request
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"results": [
+                {"index": 0, "score": 0.9}, {"index": 1, "score": 0.4}]}).encode("utf-8")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: FakeResp())
+    scorer = merged_rerank.cross_encoder_scorer("http://x/v1/rerank")
+    cands = [{"id": "0", "text": "甲"}, {"id": "1", "text": "乙"}]
+    assert scorer("q", cands) == scorer("q", cands) == {"0": 0.9, "1": 0.4}

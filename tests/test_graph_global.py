@@ -287,6 +287,83 @@ def test_answer_is_deterministic_for_same_query(tmp_path):
     assert one[2] == two[2]
 
 
+# ---------------------------------------------------------------- T-W2-A4 语义相关性（Review B-3）
+def test_semantic_mode_excludes_char_overlap_but_irrelevant():
+    """T-W2-A4 反例：字符二元组重合但无语义相关的事实，语义模式必须排除。
+
+    bigram 会把「单笔/授信/超过/五亿/元」这类字符重合的无关条款算进答案；
+    语义打分（relevance_fn）按语义相似度过滤，低分被阈值(0.3)挡掉。
+    """
+    sections = _sections([
+        ("授信审批权限管理办法 规定 单笔授信超过五亿元由总行审议", "F1"),   # 语义相关
+        ("苹果公司 单笔 授信 超过 五亿元 由谁 审议 通过 额度", "F2"),       # 字符重合但无语义
+    ])
+
+    def rel(query, text):
+        # 假语义打分：含「审批权限」= 相关，否则只字符重合 = 无关
+        return 0.9 if "审批权限" in text else 0.05
+
+    answer, citations, stats = global_report.assemble_answer(
+        sections, query="单笔授信超过五亿元由谁审议通过", max_communities=3,
+        relevance_fn=rel)
+    assert "审批权限" in answer
+    assert "苹果公司" not in answer                                    # 字符重合但无语义被排除
+    assert stats["facts_dropped_low_relevance"] == 1
+    assert stats["facts_emitted"] == 1
+
+
+def test_semantic_mode_orders_by_relevance():
+    """语义模式下事实按语义分数降序，而非 bigram 字符重合。"""
+    sections = _sections([
+        ("无关的 单笔 授信 额度 字符", "F1"),
+        ("授信审批权限 单笔授信 超过五亿元 总行审议", "F2"),
+    ])
+
+    def rel(query, text):
+        return 0.95 if "审批权限" in text else 0.2
+
+    answer, citations, _ = global_report.assemble_answer(
+        sections, query="单笔授信超过五亿元由谁审议通过", max_communities=3,
+        relevance_fn=rel)
+    assert answer.splitlines()[0].startswith("- 授信审批权限")          # 语义高分排第一
+
+
+def test_embedding_client_and_semantic_relevance_fn(monkeypatch):
+    """T-W2-A4：embedding_client 解析 18090 响应；semantic_relevance_fn 算余弦相似度。"""
+    import json
+    import urllib.request
+
+    captured = {}
+    vecs = {"查询": [1.0, 0.0], "相同方向": [1.0, 0.0], "垂直方向": [0.0, 1.0]}
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(self._payload).encode("utf-8")
+
+    def fake_urlopen(req, timeout):
+        body = json.loads(req.data.decode("utf-8"))
+        captured["body"] = body
+        data = [{"index": i, "embedding": vecs[t]}
+                for i, t in enumerate(body["input"])]
+        return FakeResp({"data": data})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    rel = global_report.semantic_relevance_fn("http://127.0.0.1:18090/v1/embeddings")
+    # query 向量 [1,0] 与 text 向量 [1,0] → 余弦 1.0；与 [0,1] → 0.0
+    assert rel("查询", "相同方向") == pytest.approx(1.0)
+    assert rel("查询", "垂直方向") == pytest.approx(0.0)
+    assert captured["body"]["model"] == "bge-m3"
+
+
 def test_health_says_not_wired_without_report(tmp_path):
     snap, _ = make_snapshot(tmp_path)
     community = client_for(snap).get("/health").json()["community"]

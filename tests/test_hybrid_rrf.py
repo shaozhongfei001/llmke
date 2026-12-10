@@ -1,58 +1,68 @@
-"""HybridRetrieval 阶段 3：RRF 按 pk 去重（HR-06）+ k=60。
+"""三路 RRF 融合（T-W1-B1 线上切读）：按 pk 去重 + 名次融合。
 
-验证 `alg_retrieval_service.app.reranker_service.merge_and_get_rrf_score` 的去重 key
-从 `page_content` 精确字符串改为**平台整数 pk**：
-
-1. 相同 pk、不同正文（ES 带标题 / 图无标题）→ 必须合并为 1 条，search_type 合并；
-2. 不同 pk、相同正文 → 必须保留 2 条（禁止按正文精确字符串去重）；
-3. pk 缺失 → 不错误合并（用进程内唯一占位）；
-4. rrf_k 默认 60（rank=0 → 1/60）。
-
-依赖说明：`reranker_service` 依赖 alg_retrieval_service 运行环境（langchain/httpx 等），
-项目根测试环境若缺依赖则 `importorskip` 跳过，不伪装成通过。
+用 langchain Document 直接测纯函数 hybrid_rrf，不 import multiple_retrieval（避免 nacos 副作用）。
 """
-
 import sys
-from pathlib import Path
+import os
 
-import pytest
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
+                                 "services", "rag-alg", "alg_retrieval_service", "app"))
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "services/rag-alg/alg_retrieval_service/app"))
+from langchain_core.documents import Document
 
-reranker_service = pytest.importorskip("reranker_service")
-Document = pytest.importorskip("langchain_core.documents").Document
-
-
-def mk(pk, text, search_type, rank=0):
-    return Document(page_content=text, metadata={
-        "pk": pk, "search": {"type": [search_type], "query": "q", "rank": [rank]}})
+from hybrid_rrf import rrf_fuse, _rrf_key
 
 
-def test_same_pk_different_content_merges():
-    d1 = mk(111, "正文A（ES 版，带标题）", "es", 0)
-    d2 = mk(111, "正文A（图版，无标题）", "graph", 1)
-    out = reranker_service.merge_and_get_rrf_score("q", {"q": [d1, d2]})["q"]
+def doc(text, pk=None):
+    return Document(page_content=text, metadata={"pk": pk} if pk is not None else {})
+
+
+def test_rrf_fuse_dedups_by_pk():
+    """HR-06：同 pk（改内容不换 id）去重，不按 page_content 精确字符串。"""
+    a = [doc("旧内容", pk=111), doc("仅A", pk=201)]
+    b = [doc("新内容", pk=111), doc("仅B", pk=202)]
+    out = rrf_fuse([a, b], top_k=10)
+    pks = [d.metadata.get("pk") for d in out]
+    assert pks.count(111) == 1, "同 pk 应去重（即使文本不同）"
+    assert len(out) == 3
+
+
+def test_rrf_fuse_same_text_different_pk_not_merged():
+    """HR-06：同文异源（不同 pk）不去重。"""
+    a = [doc("同一段正文", pk=111)]
+    b = [doc("同一段正文", pk=222)]
+    out = rrf_fuse([a, b], top_k=5)
+    assert len(out) == 2
+    assert {d.metadata["pk"] for d in out} == {111, 222}
+
+
+def test_rrf_fuse_prefers_doc_hit_by_multiple_channels():
+    """被多路召回的文档分数更高，排前面（多路共识）。"""
+    a = [doc("公共制度", pk=1), doc("仅A", pk=2)]
+    b = [doc("仅B", pk=3), doc("公共制度", pk=1)]
+    out = rrf_fuse([a, b], top_k=5)
+    assert out[0].page_content == "公共制度"
+    assert len(out) == 3
+
+
+def test_rrf_fuse_falls_back_to_text_when_no_pk():
+    """无 pk 时回落 page_content 哈希去重（向后兼容旧调用方）。"""
+    a = [doc("同一段正文")]
+    b = [doc("同一段正文")]
+    out = rrf_fuse([a, b], top_k=5)
     assert len(out) == 1
-    assert set(out[0].metadata["search_type"]) == {"es", "graph"}
 
 
-def test_different_pk_same_content_keeps_both():
-    d1 = mk(222, "相同正文", "es", 0)
-    d2 = mk(333, "相同正文", "graph", 1)
-    out = reranker_service.merge_and_get_rrf_score("q", {"q": [d1, d2]})["q"]
-    assert len(out) == 2
-    assert sorted(d.metadata["pk"] for d in out) == [222, 333]
+def test_rrf_fuse_is_deterministic():
+    """平手按去重键排序，融合结果可复现。"""
+    a = [doc("甲", pk=1), doc("乙", pk=2)]
+    b = [doc("乙", pk=2), doc("甲", pk=1)]
+    one = rrf_fuse([a, b])
+    two = rrf_fuse([a, b])
+    assert [d.page_content for d in one] == [d.page_content for d in two]
 
 
-def test_missing_pk_does_not_merge():
-    d1 = mk(None, "无pkA", "es", 0)
-    d2 = mk(None, "无pkB", "graph", 1)
-    out = reranker_service.merge_and_get_rrf_score("q", {"q": [d1, d2]})["q"]
-    assert len(out) == 2
-
-
-def test_rrf_k_defaults_to_60():
-    d = mk(444, "rank0", "es", 0)
-    out = reranker_service.merge_and_get_rrf_score("q", {"q": [d]})["q"]
-    assert out[0].metadata["score"] == pytest.approx(1 / 60)
+def test_rrf_key_prefers_pk_over_text():
+    a = doc("正文A", pk=999)
+    b = doc("正文A", pk=999)
+    assert _rrf_key(a) == _rrf_key(b) == "pk:999"

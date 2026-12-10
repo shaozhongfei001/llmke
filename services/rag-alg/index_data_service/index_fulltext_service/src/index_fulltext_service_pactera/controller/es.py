@@ -259,8 +259,9 @@ def build_actions(insert_model: InsertDataModel, s_field_names, index_name) -> T
                 _fid = meta.get("file_id")
                 if _fid in (None, ""):
                     _fid = meta.get("title")
-                ids = derive_doc_id("chunk", index_name, _fid, _seq,
-                                    hashlib.sha1(doc_dict["page_content"].encode("utf-8")).hexdigest())
+                # T-W0-A3：块身份与内容哈希分离——种子不再含 sha1(page_content)，
+                # 同一 file_id + 同一 seq 永远同 pk，改内容不换 id（内容变化由 content_hash 追踪）。
+                ids = derive_doc_id("chunk", index_name, _fid, _seq)
                 id_origin = "derived_parsed_chunk_index" if meta.get("parsed_chunk_index") is not None else "derived_chunk_index"
             else:
                 ids = create_uuid()

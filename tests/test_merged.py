@@ -98,3 +98,83 @@ def test_retriever_error_does_not_kill_other_scopes(tmp_path):
 def test_empty_scope_list_is_rejected():
     out = merged.retrieve_merged([], root="/nonexistent", loader=lambda s: None, query="q")
     assert out["reason"] == "NO_SCOPE_GIVEN" and out["passed"] is False
+
+
+# ---------------------------------------------------------------- T-W1-B1 RRF by pk（HR-06）
+def test_rrf_dedup_by_pk_not_text():
+    """HR-06：同文异源（不同 pk）不去重——按 pk 去重而非文本精确匹配。"""
+    a = [{"text": "同一段正文", "pk": 111}]
+    b = [{"text": "同一段正文", "pk": 222}]
+    out = merged.rrf_merge([a, b], top_k=5)
+    assert len(out) == 2, "同文异源（不同 pk）不得被文本去重吞掉"
+    assert {h["pk"] for h in out} == {111, 222}
+
+
+def test_rrf_same_pk_dedups_even_if_text_differs():
+    """T-W0-A3 稳定 pk：同 pk（改内容不换 id）去重。"""
+    a = [{"text": "旧内容", "pk": 111}]
+    b = [{"text": "新内容", "pk": 111}]
+    out = merged.rrf_merge([a, b], top_k=5)
+    assert len(out) == 1, "同 pk 应去重（即使文本不同）"
+
+
+def test_rrf_falls_back_to_text_when_no_pk():
+    """无 pk 时回落文本 sha256 去重（向后兼容旧调用方）。"""
+    a = [hit("同一段正文")]
+    b = [hit("同一段正文")]
+    out = merged.rrf_merge([a, b], top_k=5)
+    assert len(out) == 1
+
+
+def test_rrf_pk_from_metadata_is_used():
+    """pk 也可能在 metadata.pk（es/milvus 载荷形状）。"""
+    a = [{"text": "正文", "metadata": {"pk": 999}}]
+    b = [{"text": "正文", "metadata": {"pk": 999}}]
+    out = merged.rrf_merge([a, b], top_k=5)
+    assert len(out) == 1
+
+
+# ---------------------------------------------------------------- T-W1-B1 三路并行接入主查询
+def test_multi_channel_marks_search_type_and_dedups_by_pk():
+    """三路（es/milvus/graph）都出结果且带 search_type；同 pk 不重复。"""
+    channels = {
+        "es": lambda q, k: [{"text": "公共制度", "pk": 111}, {"text": "es独有", "pk": 201}],
+        "milvus": lambda q, k: [{"text": "公共制度", "pk": 111}, {"text": "milvus独有", "pk": 202}],
+        "graph": lambda q, k: [{"text": "图特有", "pk": 303}],
+    }
+    out = merged.retrieve_multi_channel(channels, query="制度", top_k=5)
+    assert sorted(out["channels_used"]) == ["es", "graph", "milvus"]
+    assert {h["search_type"] for h in out["hits"]} == {"es", "milvus", "graph"}
+    pks = [h["pk"] for h in out["hits"]]
+    assert pks.count(111) == 1, "同 pk 不得重复（es+milvus 都召回 pk=111）"
+    assert out["hit_count"] == 4
+
+
+def test_multi_channel_is_parallel_not_serial_append():
+    """反例：三路必须并行，不能串行 append（串行会把三路延迟线性叠加）。"""
+    import time
+
+    def slow(q, k):
+        time.sleep(0.2)
+        return [{"text": "慢", "pk": 1}]
+
+    channels = {f"c{i}": slow for i in range(3)}
+    t0 = time.time()
+    out = merged.retrieve_multi_channel(channels, query="q")
+    dt = time.time() - t0
+    # 三路并行：总耗时 ≈ 最慢一路(0.2s)；串行 append 会 ≈ 0.6s
+    assert dt < 0.45, f"三路耗时 {dt:.2f}s 接近串行 append，疑似未并行"
+    assert out["hit_count"] == 1  # 同 pk 去重
+
+
+def test_multi_channel_error_does_not_kill_other_channels():
+    """单路失败不影响其它路，记录 errors 继续融合。"""
+    def boom(q, k):
+        raise RuntimeError("es down")
+
+    channels = {"es": boom,
+                "milvus": lambda q, k: [{"text": "能查到的", "pk": 1}]}
+    out = merged.retrieve_multi_channel(channels, query="q")
+    assert out["errors"] and out["errors"][0]["channel"] == "es"
+    assert out["hit_count"] == 1 and out["channels_used"] == ["milvus"]
+    assert out["passed"] is True

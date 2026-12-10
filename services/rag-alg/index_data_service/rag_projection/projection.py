@@ -116,14 +116,14 @@ def _render_table(table):
     return "\n".join(" | ".join(cell for cell in row) for row in grid).strip()
 
 
-def _chunk_pk(index_name, file_id, seq, text):
-    """与线上同一套种子规则：chunk|index|file_id|seq|sha1(text)。
+def _chunk_pk(index_name, file_id, seq):
+    """平台 chunk 主键：chunk|index|file_id|seq（纯结构种子，不含内容哈希）。
 
-    保持一致是为了让 shadow 对照能按主键对齐；本模块另行记录 parse_artifact_id，
-    不把 artifact 塞进 seed（否则同一文本换快照就换主键，跨代比对失效）。
+    T-W0-A3（块身份稳定化）：块身份与内容哈希分离。同一 file_id 同一 seq 永远同 pk，
+    「改内容」不换 id；内容变化由 content_hash 单独追踪。同文异源（不同 file_id）自然
+    得到不同 pk、不合并（对齐 HR-01/02：整数 pk 三者一致，身份不含文本哈希）。
     """
-    seed = "|".join(["chunk", str(index_name).lower(), str(file_id), str(seq),
-                     hashlib.sha1(str(text).encode("utf-8")).hexdigest()])
+    seed = "|".join(["chunk", str(index_name).lower(), str(file_id), str(seq)])
     return int(hashlib.sha1(seed.encode("utf-8")).hexdigest()[:15], 16)
 
 
@@ -248,7 +248,8 @@ def project(artifact_dir, policy, mode=None):
         chunks.append({
             "seq": seq,
             "channel": "text",
-            "pk": _chunk_pk(policy.index_name, policy.file_id, seq, body),
+            "pk": _chunk_pk(policy.index_name, policy.file_id, seq),
+            "content_hash": hashlib.sha256(body.encode("utf-8")).hexdigest(),
             "text": body,
             "locator": locator,
             "parse_artifact_id": artifact_id,

@@ -101,23 +101,19 @@ def _pk_from_seed(seed: str) -> int:
 
 
 def create_chunk_pk(index_name, document_id, file_id, seq, page_content) -> int:
-    """文本/图片 chunk 主键：chunk|index_name|file_id|seq|sha1(text)
+    """文本/图片 chunk 主键：chunk|index_name|file_id|seq（T-W0-A3 起去内容哈希）。
 
-    R14-A-FIX-18（TL 批准）：**种子不再含 document_id**。
-    document_id 由"谁调用了解析"的路径形态决定（完整对象键 vs 裸文件名会算出两个不同的
-    base64），一旦进种子，"谁调的"就决定了"存什么 id"：
-      r12-rag/kb_9/…/x.docx  -> cjEyLXJhZy9rYl85L1IxMkZJWC1wcm9kdWN0LWxv…
-      x.docx                 -> cHJvZHVjdC1sb2FuKDEpLmRvY3g=
-    → 同一文件两种入口得到两个 pk → 图侧 `chunk_pk_list`（存的是抽取时刻的 ES `_id`）立刻悬空，
-    `exact_chunk=0` 永远修不好。去掉后 pk 只由 (库, 文件, 块序号, 内容哈希) 决定，跨入口稳定。
-    签名保留，调用方（controller.py:410/512/585）无需改动。
+    R14-A-FIX-18（TL 批准）：**种子不再含 document_id**（理由见历史注释，跨入口稳定）。
+    T-W0-A3（块身份稳定化）：**种子不再含 sha1(text)**——块身份与内容哈希分离，
+    同一 file_id 同一 seq 永远同 pk，改内容不换 id；同文异源（不同 file_id）自然不同 pk、
+    不合并。内容变化由 content_hash 单独追踪。签名保留（document_id/page_content），
+    调用方（controller.py:410/512/585）无需改动。
     """
     parts = (
         "chunk",
         "" if index_name is None else str(index_name).lower(),
         file_id,
         seq,
-        hashlib.sha1(str(page_content).encode("utf-8")).hexdigest(),
     )
     return _pk_from_seed("|".join("" if p is None else str(p) for p in parts))
 

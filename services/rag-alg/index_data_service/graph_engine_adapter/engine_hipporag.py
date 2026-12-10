@@ -54,6 +54,11 @@ class HippoRAGEngine:
                              openie_mode="online", **extra)
             self._hp = HippoRAG(global_config=cfg)
             self.save_dir = self._hp.global_config.save_dir
+            # 增量图更新（T-W0-A2 补齐另一半）：把上游 add_synonymy_edges 的全量 O(N²)
+            # KNN 换成「新实体 × 全量实体」O(M·N)。首次全量 index 时图尚无节点，new 集
+            # == 全量集，自然退化为原实现；增量 index 时才收窄为真增量，故可安全常装。
+            from .hipporag_compat import install_incremental_synonymy_edges
+            install_incremental_synonymy_edges()
         return self._hp
 
     # ---------- 建索引 ----------

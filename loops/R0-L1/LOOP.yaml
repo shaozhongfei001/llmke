@@ -1,0 +1,61 @@
+schema_version: 2
+baseline_version: 1.1.1
+loop_id: R0-L1
+kind: diagnostic
+objective:
+- T-W0-A2 增量可扩展性建模：量化「增量抽取 + 全量重建图」在 kb_1004(4520 块) 规模的成本，产「真增量(边级 upsert)/分片重建/维持现状显式限额」三方案决策书
+- 实测 add_fact_edges / add_synonymy_edges(KNN) / save_igraph 分段耗时，区分 LLM 抽取(增量可省) vs 图结构重建(增量不可省)
+- 给出 N=100/1000/4520/更大 的外推与分片边界，及「增量收益上限」结论
+scope:
+  write_paths:
+  - scripts
+  - docs
+  - loops
+  forbidden:
+  - 手改 generated
+  - 直接修改验收状态
+  - 无批准的生产数据变更
+  - 不写生产 platform/r12/data 图数据（只读实测）
+required_blockers: []
+reuse_assets: []
+implementation_principals:
+- architect
+tech_lead_principal: tech-lead
+allowed_holders:
+- architect
+- algorithm-owner
+- data-owner
+- python-engineer
+- tech-lead
+- qa-external
+gates:
+- id: baseline_check_gate
+  catalog_id: baseline.check
+  type: dev_self_check
+  argv:
+  - make
+  - baseline-check
+  required_checks:
+  - frozen_control_hashes
+  depends_on: []
+  timeout_seconds: 600
+- id: security_scan_gate
+  catalog_id: security.scan
+  type: dev_self_check
+  argv:
+  - make
+  - security-check
+  required_checks:
+  - credential_patterns
+  - safe_redacted_logs
+  depends_on:
+  - baseline_check_gate
+  timeout_seconds: 600
+repair_policy:
+  max_iterations_per_gate: 3
+  on_exhausted: STOP; retain failures, TL approves revised wave/new loop; never manually
+    reset attempts
+exit_criteria:
+- 决策书落盘 docs/architecture/，含可复跑计时命令与增量收益上限结论
+- 三方案(N=100/1000/4520 外推 + 分片边界)成文且绑定实测证据
+- TASKS.yaml T-W0-A2 置 VERIFIED 附 evidence 路径

@@ -1,0 +1,33 @@
+schema_version: 2
+baseline_version: 1.1.1
+loop_id: R2-L4
+kind: diagnostic
+objective:
+- T-W2-D3 W2 部署定义补齐（Review D-3 / P6-BACKLOG 附录A）（已完成，见 EVIDENCE.md）
+scope:
+  write_paths:
+  - docs
+  - tests
+  - loops
+  - services
+  - platform
+  - scripts
+  forbidden:
+  - 手改 generated
+  - 直接修改验收状态
+  - 无批准的生产数据变更
+required_blockers: []
+reuse_assets: []
+implementation_principals:
+- python-engineer
+tech_lead_principal: tech-lead
+allowed_holders:
+- tech-lead
+- python-engineer
+- qa-external
+gates: []
+repair_policy:
+  max_iterations_per_gate: 3
+  on_exhausted: STOP; retain failures, TL approves revised wave/new loop
+exit_criteria:
+- T-W2-D3 交付物落盘 + TASKS.yaml 置 VERIFIED

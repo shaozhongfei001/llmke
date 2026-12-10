@@ -419,3 +419,46 @@ def test_built_response_carries_apply_result(tmp_path, monkeypatch) -> None:
     assert "apply_result" in out, "契约 §2.2 的 apply_result 不得缺失"
     # 透传 `apply_fn` 的返回值（本替身返回 {"applied": N}），证明「不新造统计」
     assert out["apply_result"] == {"applied": 2}, out["apply_result"]
+
+
+# ------------------------------------------------ D6：契约 §2.2 的 sources_detail / fence / fallback_reason
+def test_built_response_carries_sources_detail_fence_fallback(tmp_path, monkeypatch) -> None:
+    """D6（P6-BACKLOG #2）：响应补齐 `sources_detail{written,entries}` + `fence{generation,revoked}` + `fallback_reason`。
+
+    `sources` 保留整数（向后兼容，不破坏 Java 侧）；`sources_detail` 是新键承载对象语义。
+    """
+    monkeypatch.delenv("LLMKE_CANARY_SCOPE", raising=False)
+    monkeypatch.delenv("LLMKE_CANARY_MODE", raising=False)
+    monkeypatch.delenv("LLMKE_CANARY_DEFAULT", raising=False)
+    docs = _docs(("A", "甲"), ("B", "乙"))
+    root, _base = _base_snapshot(tmp_path, files=[("OLD", "旧")])
+
+    out, apply_calls, _full = _run(tmp_path, _req(docs, root=str(root.parent)))
+
+    assert out["status"] == D.STATUS_BUILT
+    # sources_detail：written=True，entries = 来源条数（2 个 file 各 1 块 → 2）
+    assert out["sources_detail"] == {"written": True, "entries": 2}
+    # sources 保留整数（向后兼容）
+    assert isinstance(out["sources"], int)
+    # fence：generation + revoked（本次无撤权 → 空列表）
+    assert out["fence"]["generation"] == 0
+    assert out["fence"]["revoked"] == []
+    # fallback_reason：delta 时为 None
+    assert out["fallback_reason"] is None
+
+
+def test_built_response_revoked_file_reflected_in_fence(tmp_path, monkeypatch) -> None:
+    """D6：撤权文件进 `fence.revoked`（与 `dropped_revoked` 一致）。"""
+    monkeypatch.delenv("LLMKE_CANARY_SCOPE", raising=False)
+    monkeypatch.delenv("LLMKE_CANARY_MODE", raising=False)
+    monkeypatch.delenv("LLMKE_CANARY_DEFAULT", raising=False)
+    fence = {"generation": 1, "revoked": {"B": {"reason": "REVOKED", "generation": 1}}}
+    docs = _docs(("A", "甲"), ("B", "乙"))
+    root, _ = _base_snapshot(tmp_path, files=[("OLD", "旧")], fence=fence)
+
+    out, _a, _f = _run(tmp_path, _req(docs, root=str(root.parent)))
+
+    assert out["status"] == D.STATUS_BUILT
+    assert out["fence"]["generation"] == 1
+    assert out["fence"]["revoked"] == ["B"]
+    assert out["dropped_revoked"] == ["B"]

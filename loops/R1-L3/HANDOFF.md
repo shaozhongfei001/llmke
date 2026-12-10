@@ -1,0 +1,3 @@
+# R1-L3 交接（T-W1-B3）
+
+- T-W1-B3 VERIFIED，见 EVIDENCE.md 与 TASKS.yaml。

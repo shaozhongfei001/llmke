@@ -35,6 +35,37 @@ fe_chunk_of_http() { curl -sS -m 5 "$1" 2>/dev/null | grep -oE 'index-[A-Za-z0-9
 
 http_code() { local c; c="$(curl -sS -o /dev/null -m "${2:-5}" -w '%{http_code}' "$1" 2>/dev/null)" || true; echo "${c:-000}"; }
 
+# T-W2-D1（P6-BACKLOG #7）：bin/ 关键脚本双副本一致性校验。
+# 源码侧与部署侧（运行侧）的 bin/ 是两份人工同步的副本，无校验必然再漂移
+# （历史事故：改了源码侧 up.sh、漏同步部署侧 watchdog）。
+# 部署侧路径取 $LLMKE_DEPLOY_BIN；未设置则从 systemd unit 的 ExecStart 推断；都拿不到就跳过。
+bin_dual_copy_check() {
+  local dep_bin="${LLMKE_DEPLOY_BIN:-}"
+  if [ -z "$dep_bin" ]; then
+    dep_bin="$(grep -rhoE 'ExecStart=[^ ]+/platform/r12/bin/r12-watchdog\.sh' \
+      /etc/systemd/system /usr/lib/systemd/system 2>/dev/null | head -1 \
+      | sed -E 's#ExecStart=(.*)/platform/r12/bin/r12-watchdog\.sh#\1/platform/r12/bin#')"
+  fi
+  if [ -z "$dep_bin" ] || [ ! -d "$dep_bin" ]; then
+    echo "  [skip] bin 双副本对照：未找到部署侧 bin 目录（设 LLMKE_DEPLOY_BIN 可启用）"
+    return 0
+  fi
+  echo "== [warn] bin 双副本一致性（src=$R12/bin vs dep=$dep_bin）=="
+  local f s d
+  for f in up.sh r12-watchdog.sh r12ctl.sh; do
+    s="$(md5sum "$R12/bin/$f" 2>/dev/null | awk '{print $1}')"
+    d="$(md5sum "$dep_bin/$f" 2>/dev/null | awk '{print $1}')"
+    if [ -z "$s" ] || [ -z "$d" ]; then
+      warn "bin/$f 双侧缺失或不可读（src=${s:-?} dep=${d:-?}）"
+    elif [ "$s" = "$d" ]; then
+      ok "bin/$f 双侧一致（$s）"
+    else
+      warn "bin/$f 双副本不一致：src=$R12/bin/$f=$s dep=$dep_bin/$f=$d"
+      warn_n=$((warn_n+1))
+    fi
+  done
+}
+
 case "$ACTION" in
 up)
   echo "== 1. 基础设施（容器，命名卷保留数据；含 Nebula 3.8）=="
@@ -259,6 +290,8 @@ verify)
 
   echo "== [warn] 开发入口 =="
   check_warn "前端 dev 15174" 200 "$(http_code http://127.0.0.1:15174/ 3)"
+
+  bin_dual_copy_check
 
   echo
   if [ "$must_fail" -gt 0 ]; then

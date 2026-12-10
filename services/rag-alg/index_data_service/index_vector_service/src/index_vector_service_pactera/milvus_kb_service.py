@@ -631,9 +631,10 @@ async def add_doc_custom(insert_model: InsertDataModel) -> BaseResponse:
                 _fid = _meta.get("file_id")
                 if _fid in (None, ""):
                     _fid = _meta.get("title")
+                # T-W0-A3：与 es.py 同口径——种子不再含 sha1(page_content)，
+                # 同一 file_id + 同一 seq 永远同 pk（改内容不换 id），ES _id 与 Milvus pk 仍一致。
                 data_dict["pk"] = derive_doc_id("chunk", str(insert_model.collection_name).lower(),
-                                                _fid, _seq,
-                                                hashlib.sha1(str(doc["page_content"]).encode("utf-8")).hexdigest())
+                                                _fid, _seq)
             else:
                 data_dict["pk"] = create_uuid()
         if is_community_collection and doc["metadata"].get("community_id"):

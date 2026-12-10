@@ -1,0 +1,44 @@
+{
+ "snapshot": "/home/szf/data/dev/coordination/converge-main/release/data/graph-root/kb_1004/snapshot-20261106215232-210447-g0",
+ "device": "cuda",
+ "chunk_count": 3744,
+ "total_triples": 15078,
+ "entity_nodes_unique": 10687,
+ "facts_unique": 14388,
+ "stage_extract_entity_nodes_s": 0.0444,
+ "stage_flatten_facts_s": 0.0033,
+ "stage_add_fact_edges_FULL_s": 0.0678,
+ "add_fact_edges_edges": 27018,
+ "stage_add_fact_edges_DELTA_1new_s": 0.0005,
+ "add_fact_edges_delta_new_edges": 2,
+ "stage_add_passage_edges_FULL_s": 0.0122,
+ "add_passage_new_chunks_FULL": 3744,
+ "stage_add_passage_edges_DELTA_1new_s": 0.0001,
+ "add_passage_new_chunks_DELTA": 1,
+ "entity_store_rows": 10683,
+ "knn_scaling": [
+  {
+   "N_entity": 1000,
+   "seconds": 0.5125
+  },
+  {
+   "N_entity": 3000,
+   "seconds": 1.4463
+  },
+  {
+   "N_entity": 5000,
+   "seconds": 2.4735
+  },
+  {
+   "N_entity": 10683,
+   "seconds": 5.1446
+  }
+ ],
+ "stage_add_synonymy_edges_KNN_FULL_s": 4.4577,
+ "stage_add_synonymy_edges_KNN_DELTA_1new_s": 4.8332,
+ "graph_nodes": 14427,
+ "graph_edges": 82324,
+ "stage_add_new_edges_simulated_s": 0.0016,
+ "stage_save_igraph_write_pickle_s": 0.0753,
+ "graph_pickle_bytes": 3917009
+}

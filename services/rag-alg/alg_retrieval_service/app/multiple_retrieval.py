@@ -27,11 +27,14 @@ from operators.common.log import logger
 from projection_read import channel_name as _channel_name
 from projection_read import original_kb as _original_kb
 from utils import create_uuid
+# T-W1-B1 线上切读：三路(dense/lexical/graph) RRF 融合（纯函数抽到 hybrid_rrf，避免 import 副作用）
+from hybrid_rrf import rrf_fuse, RRF_K
 
 
 
 async def multiple_retrieval(question, knowledge_base_name, top_k, server_config, es_milvus_enabled=None, table_pk_list=None,
-                             query_condition=None, cec_kb_file_list=None, enabled_faq=False, dense_weight=None, condition_symbol='and', enable_web_search=False, enable_database=False, database_name=[]):
+                             query_condition=None, cec_kb_file_list=None, enabled_faq=False, dense_weight=None, condition_symbol='and', enable_web_search=False, enable_database=False, database_name=[],
+                             model_info=None, enable_graph=False, enable_hybrid_rrf=False):
     """
     多路召回
     :param question: 用户问题
@@ -48,6 +51,10 @@ async def multiple_retrieval(question, knowledge_base_name, top_k, server_config
     :param enable_web_search 联网搜索
     :param enable_database 数据库问答
     :param database_name 数据库名称
+    :param model_info 图检索需要的模型信息（enable_hybrid_rrf 时透传 retrieval_graph）
+    :param enable_graph 是否开启图召回
+    :param enable_hybrid_rrf 三路 RRF 融合切读开关：开启时 graph 纳入并行、按 pk 做 RRF 融合
+        （替代旧 extend 拼接）；关闭时维持现状（dense/lexical 并行 extend）
     :return: 多路召回的合并数据
     """
     tasks = []
@@ -81,7 +88,15 @@ async def multiple_retrieval(question, knowledge_base_name, top_k, server_config
         tasks.append(retrieval_web_search(question, top_k, server_config))
     if enable_database:
         tasks.append(retrieval_database_search(question, database_name, top_k, server_config))
+    # 三路 RRF 融合切读：把图召回纳入同一批 asyncio.gather 并行（不再串行 extend）
+    if enable_hybrid_rrf and enable_graph:
+        tasks.append(retrieval_graph(question, knowledge_base_name, top_k, model_info, server_config))
     results = await asyncio.gather(*tasks)
+
+    # 切读：按 pk 做 RRF 融合（HR-06 去重 + 名次融合），替代旧的 extend 拼接
+    if enable_hybrid_rrf:
+        fused = rrf_fuse(results, top_k=top_k)
+        return {question: fused} if fused else {}
 
     documents_list = []
     for res in results:

@@ -76,13 +76,41 @@ def test_projection_is_deterministic(tmp_path):
 
 
 def test_pk_matches_platform_seed_rule(tmp_path):
+    """T-W0-A3：pk 种子为纯结构 chunk|index|file_id|seq，不含内容哈希。"""
     _artifact, target = snapshot(tmp_path)
     result = P.project(target, policy(), mode="snapshot")
     chunk = result.chunks[0]
-    seed = "|".join(["chunk", "kb_9", "333", "0",
-                     hashlib.sha1(chunk["text"].encode("utf-8")).hexdigest()])
+    seed = "|".join(["chunk", "kb_9", "333", "0"])
     expected = int(hashlib.sha1(seed.encode("utf-8")).hexdigest()[:15], 16)
     assert chunk["pk"] == expected
+
+
+def test_pk_is_structural_and_does_not_depend_on_content():
+    """T-W0-A3 反例：块身份与内容哈希分离——同 (index,file_id,seq) 永远同 pk。"""
+    a = P._chunk_pk("kb_9", "333", 0)
+    assert a == P._chunk_pk("kb_9", "333", 0)          # 结构决定，内容无关
+    assert a != P._chunk_pk("kb_9", "333", 1)          # seq 不同 → pk 不同
+    assert a != P._chunk_pk("kb_9", "334", 0)          # 同文异源(file_id 不同) → pk 不同
+    assert a != P._chunk_pk("kb_10", "333", 0)         # index 不同 → pk 不同
+
+
+def test_same_text_different_file_id_does_not_merge(tmp_path):
+    """T-W0-A3 反例：同文异源两来源并存不合并——file_id 进种子，同 text 也不同 pk。"""
+    _artifact, target = snapshot(tmp_path)
+    r1 = P.project(target, policy(file_id="333"), mode="snapshot")
+    r2 = P.project(target, policy(file_id="334"), mode="snapshot")
+    assert [c["text"] for c in r1.chunks] == [c["text"] for c in r2.chunks]  # 正文相同
+    assert [c["pk"] for c in r1.chunks] != [c["pk"] for c in r2.chunks]      # pk 不同，不合并
+
+
+def test_chunk_carries_content_hash_separate_from_pk(tmp_path):
+    """T-W0-A3：内容哈希作为独立字段追踪，不混入主键。"""
+    _artifact, target = snapshot(tmp_path)
+    result = P.project(target, policy(), mode="snapshot")
+    for chunk in result.chunks:
+        assert chunk["content_hash"] == hashlib.sha256(chunk["text"].encode("utf-8")).hexdigest()
+        # pk 不含内容哈希：pk 只由 (index, file_id, seq) 决定，content_hash 独立追踪
+        assert P._chunk_pk(policy().index_name, policy().file_id, chunk["seq"]) == chunk["pk"]
 
 
 def test_ir_snapshot_text_chunks_follow_blocks(tmp_path):
@@ -160,6 +188,48 @@ def test_table_channel_is_separate_from_text(tmp_path):
     assert "日均存款" in table["text"] and "指标" in table["text"]
     assert table["pk"] == P._table_pk("kb_9", "333", 0)
     assert result.stats["chunks_text"] == 1 and result.stats["chunks_table"] == 1
+
+
+def test_table_channel_preserves_units_and_signs(tmp_path):
+    """T-W1-C2 反例：表格通道渲染必须保留单位（万元）与正负号（-100），不得抹除。"""
+    root = tmp_path / "unit-table"
+    root.mkdir()
+    text = "说明如下。\n\n| 指标 | 值 |\n| --- | --- |\n| 日均存款 | -100 万元 |\n"
+    (root / "parsed_text.md").write_text(text, encoding="utf-8")
+    digest = hashlib.sha256((root / "parsed_text.md").read_bytes()).hexdigest()
+    para = "说明如下。"
+    start = text.index(para)
+    ir = {
+        "schema_version": "document-ir/1.0", "content_uid": digest, "sha256": digest,
+        "blocks": [
+            {"block_id": "b0001", "type": "paragraph", "reading_order": 0,
+             "content_ref": {"kind": "text_span", "source": "parsed_text.md",
+                             "start_offset": start, "end_offset": start + len(para),
+                             "text": para}},
+            {"block_id": "b0002", "type": "table", "reading_order": 1,
+             "content_ref": {"kind": "table_ref", "table_id": "t001"}},
+        ],
+        "tables": [{"table_id": "t001", "block_id": "b0002", "n_rows": 2, "n_cols": 2,
+                    "cells": [
+                        {"row": 0, "col": 0, "rowspan": 1, "colspan": 1, "is_header": True, "text": "指标"},
+                        {"row": 0, "col": 1, "rowspan": 1, "colspan": 1, "is_header": True, "text": "值"},
+                        {"row": 1, "col": 0, "rowspan": 1, "colspan": 1, "is_header": False, "text": "日均存款"},
+                        {"row": 1, "col": 1, "rowspan": 1, "colspan": 1, "is_header": False, "text": "-100 万元"}]}],
+        "figures": [], "reading_order": ["b0001", "b0002"],
+    }
+    (root / "document_ir.json").write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+    (root / "artifact.json").write_text(json.dumps({
+        "artifact_id": "pa-unit", "content_uid": digest, "schema_version": "llmke-parse-artifact/2.0",
+        "parts": [{"role": "parsed_text", "relative_path": "parsed_text.md",
+                   "sha256": digest, "size_bytes": len(text.encode())}],
+        "quality": {"state": "COMPLETE", "capabilities": ["text", "document_ir"], "warnings": []},
+    }), encoding="utf-8")
+
+    result = P.project(root, policy(), mode="snapshot")
+    table = [c for c in result.chunks if c["channel"] == "table"][0]
+    assert "-100" in table["text"]        # 负号不抹除
+    assert "万元" in table["text"]        # 单位不抹除
+    assert "日均存款" in table["text"]     # 行标签不抹除
 
 
 def test_coverage_gap_is_refused():

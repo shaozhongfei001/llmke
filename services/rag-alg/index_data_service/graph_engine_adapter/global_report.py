@@ -34,7 +34,7 @@ import hashlib
 import json
 import math
 import os
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .assertions import SourceRef
 from .community import build_report
@@ -147,32 +147,106 @@ def _relevance(query: str, section: Dict[str, Any]) -> int:
     return len(grams & _bigrams(text))
 
 
+def embedding_client(embed_url: str, *, model: str = "bge-m3",
+                     timeout_s: float = 30.0) -> Callable[[List[str]], List[List[float]]]:
+    """调 18090 `/v1/embeddings`，把若干文本编码成向量（bge-m3 1024 维，已 L2 归一化）。
+
+    T-W2-A4：global 语义检索的 embedding 源；零 LLM 依赖、确定性（同输入同向量）。
+    """
+    import urllib.request
+    import urllib.error
+
+    def embed(texts: List[str]) -> List[List[float]]:
+        body = json.dumps({"model": model, "input": texts}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(embed_url, data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"embedding HTTP {exc.code}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"embedding 调用失败: {type(exc).__name__}: {exc}") from exc
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise RuntimeError("embedding 响应缺 data 列表")
+        rows = sorted(data, key=lambda d: int(d.get("index", 0)))
+        return [list(r.get("embedding") or []) for r in rows]
+
+    return embed
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if not na or not nb:
+        return 0.0
+    return dot / (na * nb)
+
+
+def semantic_relevance_fn(embed_url: str, *, model: str = "bge-m3") -> Callable[[str, str], float]:
+    """语义相关性打分器：query 与 text 的 embedding 余弦相似度（替代 bigram 字符重合）。
+
+    T-W2-A4（Review B-3）：bigram 只看字符重合，会把「字符重合但无语义相关」的事实拼进
+    global 答案；语义相似度能区分二者（embedding 已 L2 归一化，余弦=点积）。
+    缓存 query 向量避免重复编码同一问句。
+    """
+    embed = embedding_client(embed_url, model=model)
+    cache: Dict[str, List[float]] = {}
+
+    def rel(query: str, text: str) -> float:
+        qkey = "q:" + query
+        if qkey not in cache:
+            cache[qkey] = embed([query])[0]
+        tv = embed([text])[0]
+        return _cosine(cache[qkey], tv)
+
+    return rel
+
+
+def _section_text(section: Dict[str, Any]) -> str:
+    return " ".join([str(f.get("text") or "") for f in section.get("facts") or []]
+                    + [str(e) for e in section.get("entities") or []])
+
+
 def assemble_answer(sections: Sequence[Dict[str, Any]], *,
                     max_communities: int = 3, query: str = "",
                     max_facts_per_community: int = 5,
-                    min_fact_ratio: float = 0.2
+                    min_fact_ratio: float = 0.2,
+                    relevance_fn: Optional[Callable[[str, str], float]] = None
                     ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
     """把报告里的社区事实拼成答案：每行一条事实、逐条带来源，不写无来源的结论。
 
     相关性截断（只在给了 query 时生效，**query 为空保持原行为**，否则 global 无 query 会全空）：
 
-    - 阈值 = max(1, ceil(len(query 二元组) × min_fact_ratio))。默认 0.2 不是拍的：
-      问"单笔授信超过五亿元由谁审议通过"（14 个二元组）时，相关事实 4–12 分、
-      "集团客户…统一授信额度为20亿元"只有 2 分——**只滤"0 重合"拦不住它**，
-      按 0.2（=3 分）才把无关条款清掉，同时保住 4 分以上的相关条款。
-    - 每个社区最多 `max_facts_per_community` 条，社区内按重合度降序（同分保持原序，稳定）。
+    - **bigram 模式（默认，relevance_fn=None）**：阈值 = max(1, ceil(len(query 二元组) × min_fact_ratio))。
+      默认 0.2 不是拍的：问"单笔授信超过五亿元由谁审议通过"（14 个二元组）时，相关事实 4–12 分、
+      "集团客户…统一授信额度为20亿元"只有 2 分——只滤"0 重合"拦不住它，按 0.2（=3 分）才把无关条款清掉。
+    - **语义模式（relevance_fn 提供，T-W2-A4）**：阈值 = 0.3（embedding 余弦相似度绝对下界），
+      把「字符重合但无语义相关」的事实排除；社区与事实都按语义分数降序。
+    - 每个社区最多 `max_facts_per_community` 条，社区内按相关度降序（同分保持原序，稳定）。
     - 只影响**答案组装**：`community.json` 里的完整事实不动，审计与引用校验照旧。
 
     返回 `(answer, citations, stats)`；stats 说明一共多少条、输出多少条、被阈值/上限各挡掉多少，
     避免"过滤"变成静默丢数据。
     """
-    grams = _bigrams(query) if query and query.strip() else set()
-    threshold = max(1, math.ceil(len(grams) * min_fact_ratio)) if grams else 0
+    semantic = relevance_fn is not None
+    grams = _bigrams(query) if (query and query.strip() and not semantic) else set()
+    if semantic:
+        threshold = 0.3 if query and query.strip() else 0.0
+    else:
+        threshold = max(1, math.ceil(len(grams) * min_fact_ratio)) if grams else 0
     cap = max(1, int(max_facts_per_community))
 
     cutoff = min(len(sections), max(0, int(max_communities)))
     ordered = list(sections[:cutoff])
-    if grams:
+    if semantic:
+        if query and query.strip():
+            order = sorted(enumerate(ordered),
+                           key=lambda pair: (-relevance_fn(query, _section_text(pair[1])), pair[0]))
+            ordered = [section for _, section in order]
+    elif grams:
         order = sorted(enumerate(ordered),
                        key=lambda pair: (-_relevance(query, pair[1]), pair[0]))
         ordered = [section for _, section in order]
@@ -182,9 +256,9 @@ def assemble_answer(sections: Sequence[Dict[str, Any]], *,
     stats: Dict[str, Any] = {"communities_used": 0, "facts_seen": 0, "facts_emitted": 0,
                              "facts_dropped_low_relevance": 0, "facts_dropped_by_cap": 0,
                              "min_fact_hits": threshold, "max_facts_per_community": cap,
-                             "query_filtered": bool(grams)}
+                             "query_filtered": bool(grams or semantic)}
     for section in ordered:
-        scored: List[Tuple[int, int, Dict[str, Any], List[str]]] = []
+        scored: List[Tuple[float, int, Dict[str, Any], List[str]]] = []
         for i, fact in enumerate(section.get("facts") or []):
             if not isinstance(fact, dict):
                 continue
@@ -195,12 +269,18 @@ def assemble_answer(sections: Sequence[Dict[str, Any]], *,
             if blocked:
                 stats["facts_dropped_low_relevance"] += 1
                 continue
-            hits = len(grams & _bigrams(fact["text"])) if grams else 0
-            if grams and hits < threshold:
-                stats["facts_dropped_low_relevance"] += 1
-                continue
+            if semantic:
+                hits = relevance_fn(query, str(fact["text"])) if query and query.strip() else 1.0
+                if query and query.strip() and hits < threshold:
+                    stats["facts_dropped_low_relevance"] += 1
+                    continue
+            else:
+                hits = float(len(grams & _bigrams(fact["text"])) if grams else 0)
+                if grams and hits < threshold:
+                    stats["facts_dropped_low_relevance"] += 1
+                    continue
             scored.append((hits, i, fact, sources))
-        # 稳定排序：重合度降序，同分保持报告原序 → 同输入同输出
+        # 稳定排序：相关度降序，同分保持报告原序 → 同输入同输出
         scored.sort(key=lambda row: (-row[0], row[1]))
         if len(scored) > cap:
             stats["facts_dropped_by_cap"] += len(scored) - cap

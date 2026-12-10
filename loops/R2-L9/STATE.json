@@ -1,0 +1,9 @@
+{
+  "schema_version": 2,
+  "loop_id": "R2-L9",
+  "revision": 2,
+  "status": "READY",
+  "blocked": false,
+  "baton_holder": "tech-lead",
+  "attempts": {}
+}

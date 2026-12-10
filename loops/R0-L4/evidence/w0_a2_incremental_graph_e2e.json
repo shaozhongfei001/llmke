@@ -1,0 +1,9 @@
+{
+  "before": {"V": 146, "E": 429, "entities": 116},
+  "after": {"V": 157, "E": 534, "entities": 126},
+  "entity_delta": 10,
+  "V_delta": 11,
+  "E_delta": 105,
+  "apply_delta": {"deleted": 0, "added": 1, "reused": 30, "remaining": 31, "consistent": true},
+  "note": "增量加 1 块：V +11(=1 chunk+10 新实体)、E +105；KNN 日志显示只对 1 个 query batch(10 新实体) 跑，非全量 126 实体；num_synonymy_triples 负数为 get_graph_info 增量统计口径既有问题(非补丁引入)"
+}

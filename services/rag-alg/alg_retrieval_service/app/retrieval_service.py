@@ -25,7 +25,8 @@ from utils import return_nacos_model, create_uuid
 
 
 async def retrieval_data(knowledge_base_name, top_k, server_config, verify_queries, enabled_summary=False, enabled_faq=True, es_milvus_enabled=None,
-                         query_condition=None, cec_kb_file_list=None, dense_weight=None, condition_symbol='and', enable_web_search=False, enable_database=False, database_name=[]):
+                         query_condition=None, cec_kb_file_list=None, dense_weight=None, condition_symbol='and', enable_web_search=False, enable_database=False, database_name=[],
+                         model_info=None, enable_graph=False, enable_hybrid_rrf=False):
     """
     多路召回
     :param knowledge_base_name: 知识库名称
@@ -67,7 +68,8 @@ async def retrieval_data(knowledge_base_name, top_k, server_config, verify_queri
     full_knowledge_base_name.extend(_channel("table_chunks"))
     tasks = [multiple_retrieval(query, full_knowledge_base_name, top_k, server_config, es_milvus_enabled=es_milvus_enabled,
                                 query_condition=query_condition, cec_kb_file_list=cec_kb_file_list, enabled_faq=enabled_faq, condition_symbol=condition_symbol,
-                                dense_weight=dense_weight, enable_web_search=enable_web_search, enable_database=enable_database, database_name=database_name) for
+                                dense_weight=dense_weight, enable_web_search=enable_web_search, enable_database=enable_database, database_name=database_name,
+                                model_info=model_info, enable_graph=enable_graph, enable_hybrid_rrf=enable_hybrid_rrf) for
              query in verify_queries]
     results = await asyncio.gather(*tasks)
     multiple_retrieval_data = await asyncio.to_thread(lambda: multiple_retrieval_data_process(results))
@@ -404,11 +406,16 @@ async def multiple_retrieval_documents(qa_model: QARetrieveConfig):
         2: {"es": True, "milvus": False},
         3: {"es": False, "milvus": True}
     }
+    # 三路 RRF 融合切读开关（T-W1-B1 上线切换）：nacos 配置 hybrid_rrf_enabled 控制，
+    # 默认 False（行为与旧版一致）；开启后 dense/lexical/graph 三路并行 + 按 pk RRF 融合。
+    hybrid_rrf_enabled = bool(server_config.get("hybrid_rrf_enabled", False))
     documents, table_summary_data, web_search_list, database_list = await retrieval_data(qa_model.knowledge_base_name, qa_model.top_k, server_config, verify_queries=queries,
                                                          enabled_faq=qa_model.enabled_faq, query_condition=qa_model.condition_json, enabled_summary=True,
                                                          es_milvus_enabled=search_policy_map.get(qa_model.search_policy, 1), dense_weight=qa_model.dense_weight,
                                                          condition_symbol=qa_model.condition_logic_operations, enable_web_search=qa_model.enable_web_search,
-                                                                          enable_database=qa_model.enable_database, database_name=qa_model.database_name)
+                                                                          enable_database=qa_model.enable_database, database_name=qa_model.database_name,
+                                                                          model_info=qa_model.model_info, enable_graph=qa_model.enabled_graph,
+                                                                          enable_hybrid_rrf=hybrid_rrf_enabled)
     logger.info(f"查询时长：{time.time() - t123}")
     logger.info(f"共查出:{len(documents)}条数据")
 
@@ -489,8 +496,9 @@ async def multiple_retrieval_documents(qa_model: QARetrieveConfig):
                                   "web_documents_list": web_documents_result_list[:qa_model.top_k],
                                   "log_list": log_list})
 
-    # 查询图
-    if qa_model.enabled_graph:
+    # 查询图（串行兜底：仅在三路 RRF 融合未开启时走这里；开启后 graph 已在
+    # multiple_retrieval 里与 dense/lexical 并行召回，再走一遍会重复）
+    if qa_model.enabled_graph and not hybrid_rrf_enabled:
         graph_documents = await retrieval_graph(query, qa_model.knowledge_base_name, qa_model.top_k, qa_model.model_info,
                                                server_config)
         if graph_documents:

@@ -1,0 +1,32 @@
+schema_version: 2
+baseline_version: 1.1.1
+loop_id: R1-L2
+kind: implementation
+objective:
+- T-W1-B1 三路 RRF 融合接入主路径
+scope:
+  write_paths:
+  - docs
+  - tests
+  - loops
+  - services
+  - platform
+  - scripts
+  forbidden:
+  - 手改 generated
+  - 直接修改验收状态
+  - 无批准的生产数据变更
+required_blockers: []
+reuse_assets: []
+implementation_principals:
+- tech-lead
+tech_lead_principal: tech-lead
+allowed_holders:
+- tech-lead
+- qa-external
+gates: []
+repair_policy:
+  max_iterations_per_gate: 3
+  on_exhausted: STOP; retain failures, TL approves revised wave/new loop
+exit_criteria:
+- T-W1-B1 交付物落盘 + TASKS.yaml 状态更新

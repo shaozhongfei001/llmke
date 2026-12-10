@@ -1,11 +1,12 @@
 # V2 后续任务台账（真实施工状态）
 # state: TODO | DOING | BLOCKED | VERIFIED（VERIFIED 需 evidence 路径）
+# W 系列（评审缺陷收敛）新增字段：tier=high|mid|low（难度档）；model=DeepSeek-V4-Pro|DeepSeek-V4.1-flash（模型资源）
 
 meta:
   run_id: V2-POST-REVIEW-20261102
   taskbook: docs/v2-tasks/TASKBOOK.md
   base_commit: bb32876
-  updated: '2026-11-08T00:00:00+08:00'
+  updated: '2026-11-16T00:00:00+08:00'
 tasks:
 - id: T-V2-01
   parent: VL0
@@ -813,4 +814,417 @@ tasks:
   acceptance: []
   evidence: ''
   blocker: ''
+  artifacts: []
+
+# ============================================================
+# W 系列：架构评审缺陷收敛（2026-11-16 派工，来源 GLOBAL-ARCHITECTURE-REVIEW §4/§5 + P6-BACKLOG）
+# 调度（2026-11-16 修订）：依赖驱动并行——depends_on 满足 + 无环境阻塞即可开工，不受前一波是否收口限制。
+#   波次(W0/W1/W2)仅是优先级参考、不是冻结开关；depends_on 仅挂真实技术依赖（可跨波）。
+#   修订缘由：原「波间串行」被刚性执行，致无 LLM/embedding 依赖的 D 系列被冻结、流水线空转。
+# 新增字段 tier=难度档 / model=模型资源（见文件头注释）。
+# ============================================================
+
+# ---- Wave 0：正确性基座（P0，串行 A-2 → A-3 → A-1）----
+
+- id: T-W0-A2
+  title: W0 增量可扩展性建模（Review B-1）
+  parent: W0
+  loop: R0-L1
+  owner: architect
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on: []
+  state: VERIFIED
+  next_action: 已实测 kb_1004(3744块/10683实体) 分段成本：add_synonymy_edges 全量实体暴力KNN O(N²) 是图重建瓶颈(占95%+)。【续跑修正】增量图更新已落地：hipporag_compat.incremental_add_synonymy_edges 补丁把 synonymy KNN 从全量 O(N²) 改为新实体×全量 O(M·N)，实测 10683 实体新增 10~500 时增量 KNN 快 4.6~5.9×；端到端 kb_9 增量加1块 V 146→157(+11)/E 429→534 consistent=true，KNN 只对新实体(1 batch)。修正早期「增量不省」结论——不省是因上游 add_synonymy_edges 实现没做增量，补丁补上后真增量成立
+  acceptance:
+  - 决策书含可复跑计时命令与增量收益上限结论
+  - N=100/1000/4520 外推 + 分片边界
+  evidence: docs/architecture/W0-A2-增量可扩展性建模决策书.md; tests/test_graph_hipporag_compat.py
+  blocker: ''
+  artifacts:
+  - docs/architecture/W0-A2-增量可扩展性建模决策书.md
+  - scripts/w0_a2_rebuild_cost_bench.py
+  - scripts/w0_a2_incremental_synonymy_bench.py
+  - scripts/w0_a2_incremental_graph_e2e.py
+  - services/rag-alg/index_data_service/graph_engine_adapter/hipporag_compat.py
+  - services/rag-alg/index_data_service/graph_engine_adapter/engine_hipporag.py
+  - loops/R0-L1/evidence/w0_a2_cost_gpu.json
+  - loops/R0-L1/evidence/w0_a2_cost_cpu.json
+
+- id: T-W0-A3
+  title: W0 块身份稳定化（Review B-2）
+  parent: W0
+  loop: R0-L2
+  owner: algorithm-owner
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on:
+  - T-W0-A2
+  state: VERIFIED
+  next_action: 已把四处 pk 种子(create_chunk_pk/_chunk_pk/es.derive_doc_id/milvus.derive_doc_id)从 chunk|index|file_id|seq|sha1(text) 改为纯结构 chunk|index|file_id|seq；chunk 新增 content_hash=sha256(text) 独立追踪。反例测试 16+8+4 passed；迁移(影子双写)衔接 T-W2-D4
+  acceptance:
+  - 同一文件重投影 pk 集合完全一致
+  - 同文异源两来源并存不合并
+  evidence: docs/architecture/W0-A3-块身份稳定化.md
+  blocker: ''
+  artifacts:
+  - docs/architecture/W0-A3-块身份稳定化.md
+  - services/rag-alg/index_data_service/rag_projection/projection.py
+  - services/rag-alg/alg_doc_parse_service/server/utils.py
+  - services/rag-alg/index_data_service/index_fulltext_service/src/index_fulltext_service_pactera/controller/es.py
+  - services/rag-alg/index_data_service/index_vector_service/src/index_vector_service_pactera/milvus_kb_service.py
+  - tests/test_rag_projection.py
+
+- id: T-W0-A1a
+  title: W0 检索等价性-离线只读口径（Review B-4 第一段）
+  parent: W0
+  loop: R0-L3
+  owner: product-owner
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on:
+  - T-W0-A3
+  state: VERIFIED
+  next_action: 已证排序因子确定性（pk 纯结构种子/sources 映射/community 标签传播/图结构 KNN 均确定），复跑验证 community+pk 确定性 PASS；结论「未变更内容排序不回退的前提成立」，真实 full vs delta 对照留 T-W0-A1b（依赖 LLM/embedding）
+  acceptance:
+  - 未变更内容排序不回退（离线只读口径）
+  evidence: docs/architecture/W0-A1a-离线检索等价性.md
+  blocker: ''
+  artifacts:
+  - docs/architecture/W0-A1a-离线检索等价性.md
+
+- id: T-W0-A1b
+  title: W0 检索等价性-真实 e2e（Review B-4 第二段，阻塞）
+  parent: W0
+  loop: R0-L4
+  owner: product-owner
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on:
+  - T-W0-A1a
+  - T-W1-B2
+  state: TODO
+  next_action: G-2 阈值已裁定(Owner 2026-11-23：top1 一致率≥0.9 判 STABLE)；预演已跑通(kb_9 两份快照+10 问句+stability.evaluate)：基线同快照 top1=1.0 稳定、full vs delta top1=0.8~0.9 边界摆动，漂移根因=概念式问句种子识别弱(确定性 DIFF)+LLM 抽取采样随机(间歇性 DIFF)。正式 50 条口径仍归 T-D2MD-18 勿重复造
+  acceptance:
+  - stability top1/ordered/overlap 达标且漂移根因有结论
+  evidence: docs/architecture/W0-A1b-检索等价性预演.md
+  blocker: '漂移根因已有结论(概念式问句种子识别弱+LLM 抽取随机)；正式验收仍缺 T-D2MD-18 的 50 条固定口径(依赖链 17←16←15←14 未闭环)与检索确定性(LLM temperature/seed 固定+种子识别增强，属运行态变更)'
+  artifacts:
+  - docs/architecture/W0-A1b-检索等价性预演.md
+  - scripts/w0_a1b_stability_preview.py
+  - loops/R0-L4/evidence/w0_a1b_stability_preview.json
+
+# ---- Wave 1：混合检索 + 解析（P1，并行）----
+
+- id: T-W1-B2
+  title: W1 统一 embedding 到 Milvus（Review C-2）
+  parent: W1
+  loop: R1-L1
+  owner: algorithm-owner
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on: []
+  state: VERIFIED
+  next_action: 已恢复 18090(bge-m3) 后验证统一 embedding 链路端到端通：19526 insert_vector_documents_custom 用 bge-m3 算 embedding 建 collection 写 doc(pk=100001)成功，milvus_vector_search 返回非空(pk 对齐 score=0.94)；index_writer.build 产出 es/milvus 双计划 doc 数/pk 一致、collection 同 v2cand_kb_9、model_name=bge-m3。根因=18090 服务关闭(非配置缺失)
+  acceptance:
+  - kb_9/kb_1004 出 collection，doc 数/pk 与 ES 一一对应
+  - retrieval_milvus 返回非空
+  evidence: docs/architecture/W1-C1-PDF解析器选型.md
+  blocker: '真实 kb_9/kb_1004 全量语料 ingest(store.commit→project→build→apply 全链路)属 T-D2MD 系列，本任务只证 embedding 链路'
+  artifacts:
+  - services/rag-alg/index_data_service/ingest_pipeline/index_writer.py
+
+- id: T-W1-B1
+  title: W1 三路 RRF 融合接入主路径（Review C-1）
+  parent: W1
+  loop: R1-L2
+  owner: algorithm-owner
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on:
+  - T-W1-B2
+  state: VERIFIED
+  next_action: 三路 RRF 融合全链路已落地：①merged.retrieve_multi_channel(三路并行+rrf_merge+search_type) 测试14 passed+变异复验；②线上主查询 alg_retrieval_service 抽 hybrid_rrf.rrf_fuse(纯函数按 pk 去重 RRF) + multiple_retrieval 加 enable_hybrid_rrf 切读开关(graph 纳入 asyncio.gather 并行+RRF 融合替代 extend)，6 断言通过+变异复验(忽略pk→同文异源被吞 FAIL)
+  acceptance:
+  - search_type 同时出现 es+milvus+graph 且同 pk 不重复
+  - 反例：串行 append 必须 FAIL
+  evidence: tests/test_merged.py; tests/test_hybrid_rrf.py
+  blocker: '切读开关(enable_hybrid_rrf)代码已落地且默认关闭；真正切到线上(改配置开启开关+重启检索服务)属运行态变更，需 Owner 授权窗口'
+  artifacts:
+  - services/rag-alg/index_data_service/graph_engine_adapter/merged.py
+  - services/rag-alg/alg_retrieval_service/app/hybrid_rrf.py
+  - services/rag-alg/alg_retrieval_service/app/multiple_retrieval.py
+  - tests/test_merged.py
+  - tests/test_hybrid_rrf.py
+
+- id: T-W1-B3
+  title: W1 rerank 交叉编码器 + 相对阈值（Review C-3）
+  parent: W1
+  loop: R1-L3
+  owner: algorithm-owner
+  tier: mid
+  model: DeepSeek-V4-Pro
+  depends_on:
+  - T-W1-B1
+  state: VERIFIED
+  next_action: 已加 merged_rerank.cross_encoder_scorer（调 18091 bge-reranker-v2-m3 交叉编码器，确定性、零 LLM）+ rerank() 相对阈值 rel_threshold=0.3（top 最高分×0.3 以下过滤弱相关）；集成验证真实 18091 确定性打分 PASS(两次一致)+相对阈值过滤 2 条弱相关；单测 23 passed + 变异复验(floor 恒0→FAIL)
+  acceptance:
+  - 同输入同输出（确定性）
+  - 反例：LLM 打分非确定性路径必须 FAIL
+  evidence: tests/test_merged_rerank.py
+  blocker: '接入主路径(在 RRF 融合后调用 rerank)属 T-W1-B1 收口；本任务只落打分器与阈值'
+  artifacts:
+  - services/rag-alg/index_data_service/graph_engine_adapter/merged_rerank.py
+  - tests/test_merged_rerank.py
+
+- id: T-W1-C1
+  title: W1 PDF 离线解析（Review A-3）
+  parent: W1
+  loop: R1-L4
+  owner: python-engineer
+  tier: mid
+  model: DeepSeek-V4-Pro
+  depends_on: []
+  state: VERIFIED
+  next_action: 选型已完成：数字 PDF 用 PyMuPDF(fitz) 替代 MinerU(实测本机 fitz 抽取文本+布局块可用、magic_pdf 仅权重有 CLI/配置缺)；扫描 PDF 保留 MinerU(OCR)。fitz 版 IR 解析器实现属 doc2md 侧(015 批次)，llmke 侧不重复造
+  acceptance:
+  - PDF 真实文件走完整链路，document_ir.json 通过校验
+  - 反例：txt 不回落 LibreOffice 老路径、无 IR 不降级 text-only
+  evidence: docs/architecture/W1-C1-PDF解析器选型.md
+  blocker: '数字 PDF fitz 版 IR 解析器实现属 doc2md 侧(待 015 落地)；扫描 PDF OCR 需补 magic-pdf CLI+配置'
+  artifacts:
+  - docs/architecture/W1-C1-PDF解析器选型.md
+
+- id: T-W1-C2
+  title: W1 表格语义投影（Review A-4）
+  parent: W1
+  loop: R1-L5
+  owner: algorithm-owner
+  tier: mid
+  model: DeepSeek-V4-Pro
+  depends_on:
+  - T-W1-B2
+  state: VERIFIED
+  next_action: 表格通道投影已补齐并验证：projection._render_table 按 cell.text 原样渲染(保留单位/正负号/行标签)，table 通道独立于正文(test_table_channel_is_separate_from_text)；补反例 test_table_channel_preserves_units_and_signs(负号-100/单位万元不抹除)+变异复验(抹除数字→FAIL)。snapshot 可切换依赖 B2(embedding)+D2(切读开关)已就绪
+  acceptance:
+  - table_chunks_* 与正文对齐，单位/正负号不抹除
+  - snapshot 模式可安全切换
+  evidence: tests/test_rag_projection.py
+  blocker: ''
+  artifacts:
+  - services/rag-alg/index_data_service/rag_projection/projection.py
+  - tests/test_rag_projection.py
+
+# ---- Wave 2：质量 + 治理（P2，并行）----
+
+- id: T-W2-A4
+  title: W2 global 语义升级（Review B-3）
+  parent: W2
+  loop: R2-L1
+  owner: algorithm-owner
+  tier: mid
+  model: DeepSeek-V4-Pro
+  depends_on: []
+  state: VERIFIED
+  next_action: 已加 global_report.embedding_client + semantic_relevance_fn（调 18090 bge-m3 语义相似度替代 bigram 字符重合）+ assemble_answer 加 relevance_fn 参数（语义模式阈值 0.3 排序+过滤）；单测 18 passed + 集成验证语义排序有效(相关0.77>字符重合0.61~0.65>无关0.44)；引文 SOURCE_HINT 保留逐条可核验
+  acceptance:
+  - 相关社区召回准确率提升，引用逐条可核验
+  - 反例：字符重合无语义相关的事实必须被排除
+  evidence: tests/test_graph_global.py
+  blocker: 'embedding 语义相似度对同领域不同子话题区分度有限(0.77 vs 0.61~0.65)，「完美过滤字符重合但无语义」需 LLM 相关性判断(HR-10 的 LLM 社区摘要选项)作为后续增强；语义排序已生效'
+  artifacts:
+  - services/rag-alg/index_data_service/graph_engine_adapter/global_report.py
+  - tests/test_graph_global.py
+
+- id: T-W2-D1
+  title: W2 部署脚本双副本一致性校验（Review D-1 / P6-BACKLOG #7）
+  parent: W2
+  loop: R2-L2
+  owner: python-engineer
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: up.sh verify 已加 bin_dual_copy_check：对比 bin/ 关键脚本(up.sh/r12-watchdog.sh/r12ctl.sh)与部署侧(LLMKE_DEPLOY_BIN 或 systemd ExecStart 推断) md5，不一致 warn 不 fail；实测一致→ok/不一致→warn(含双侧路径与md5)/无部署侧→skip
+  acceptance:
+  - 两侧不一致时输出 warn + 双侧路径与 md5
+  evidence: platform/r12/bin/up.sh
+  blocker: ''
+  artifacts:
+  - platform/r12/bin/up.sh
+
+- id: T-W2-D2
+  title: W2 标准 snapshot 切读开关（Review D-2）
+  parent: W2
+  loop: R2-L3
+  owner: integration-agent
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on: []
+  state: VERIFIED
+  next_action: 已实现(P2-L8 批次)：projection_read.py 支持 INGEST_READ_MODE=legacy|shadow|snapshot + INGEST_READ_KBS 按库灰度 + INGEST_READ_PREFIX；RUNTIME-SWITCHES.yaml 已登记三开关；本会话复核 test_projection_read 6 + test_runtime_switches 2 全 PASS，验收(按库生效/未知值拒绝)满足
+  acceptance:
+  - 开关按库生效，未知值拒绝
+  evidence: tests/test_projection_read.py
+  blocker: ''
+  artifacts:
+  - services/rag-alg/alg_retrieval_service/app/projection_read.py
+  - docs/policies/RUNTIME-SWITCHES.yaml
+  - tests/test_projection_read.py
+  - tests/test_runtime_switches.py
+
+- id: T-W2-D3
+  title: W2 部署定义补齐（Review D-3 / P6-BACKLOG 附录A）
+  parent: W2
+  loop: R2-L4
+  owner: python-engineer
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: 已补源码侧 kb-ingest.env（部署侧缺失副本已补回）；探针校验内容已落地(r12-watchdog.sh ingest_content_ok 校验 graph_api+configured、up.sh verify 18096 内容 must)；实测 graph_api 指向错误 19999→exit 1 判不健康
+  acceptance:
+  - 探针校验 graph_api 内容，内容不符判不健康
+  evidence: platform/r12/bin/r12-watchdog.sh
+  blocker: ''
+  artifacts:
+  - platform/r12/conf/kb-ingest.env
+  - platform/r12/bin/r12-watchdog.sh
+  - platform/r12/bin/up.sh
+
+- id: T-W2-D4
+  title: W2 pk 迁移影子双写（Review D-4）
+  parent: W2
+  loop: R2-L5
+  owner: data-owner
+  tier: high
+  model: DeepSeek-V4-Pro
+  depends_on:
+  - T-W0-A3
+  state: VERIFIED
+  next_action: 已对账迁移基础设施四项全就绪(index_writer v2cand_ 写侧/切读开关/图指针 CAS+回滚/稳定 pk)，组合成 P-a影子双写→P-b required_checks→P-c原子切读→P-d回滚 迁移流程；实际切读属运行态变更需 Owner 授权
+  acceptance:
+  - 切换后旧发布可读、引用可回指
+  evidence: docs/architecture/W2-D4-pk迁移影子双写.md
+  blocker: '实际切读(INGEST_READ_MODE=snapshot + 图指针 CAS)属运行态变更，需 Owner 授权；table_summary 影子未产，全量切读前须补齐'
+  artifacts:
+  - docs/architecture/W2-D4-pk迁移影子双写.md
+
+- id: T-W2-D5
+  title: W2 /health 闭包两处读取（P6-BACKLOG #1）
+  parent: W2
+  loop: R2-L6
+  owner: python-engineer
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: 已改 /health 读 app.state.bound_graph_api（闭包实际绑定值）而非重读 env；补 2 反例测试（默认构建绑定启动值+热更 env 后不变、注入 service 如实报 None）；变异复验 2/2 捕获
+  acceptance:
+  - 热更 env 后 health 与实际绑定一致
+  evidence: tests/test_ingest_health_l13.py
+  blocker: ''
+  artifacts:
+  - services/rag-alg/index_data_service/kb_ingest_service.py
+  - tests/test_ingest_health_l13.py
+
+- id: T-W2-D6
+  title: W2 契约 §2.2 三字段（P6-BACKLOG #2）
+  parent: W2
+  loop: R2-L7
+  owner: integration-agent
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: 已补 sources_detail{written,entries}(sources 保留整数向后兼容)+fence{generation,revoked}+fallback_reason 三块；_finalize_snapshot 额外返回 entries/revoked；补 2 测试；变异复验 1/1 捕获
+  acceptance:
+  - §2.2 全字段机器可校验
+  evidence: services/rag-alg/index_data_service/tests/test_delta_build_l9.py
+  blocker: ''
+  artifacts:
+  - services/rag-alg/index_data_service/graph_engine_adapter/delta_build.py
+  - services/rag-alg/index_data_service/tests/test_delta_build_l9.py
+
+- id: T-W2-D7
+  title: W2 documents vs remaining 口径（P6-BACKLOG #3）
+  parent: W2
+  loop: R2-L8
+  owner: integration-agent
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: 契约 §2.2 已加计数口径注释：documents=live 行数(非去重块数)，remaining/expected=去重文本数，同文异源时 documents>remaining 属正常
+  acceptance:
+  - 口径注释落地，对账脚本不再误判
+  evidence: docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+  blocker: ''
+  artifacts:
+  - docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+
+- id: T-W2-D8
+  title: W2 GRAPH_API_UNREACHABLE 双码（P6-BACKLOG #4）
+  parent: W2
+  loop: R2-L9
+  owner: integration-agent
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: 契约 §5 已明确「同 code 不同入口以 status 为准」：commit 捕获→207 PARTIAL(软失败可重放)，pipeline 抛出→502(硬失败)；不改已验收代码
+  acceptance:
+  - 调用方单看 code 可判严重性
+  evidence: docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+  blocker: ''
+  artifacts:
+  - docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+
+- id: T-W2-D9
+  title: W2 错误码命名不一致（P6-BACKLOG #5）
+  parent: W2
+  loop: R2-L10
+  owner: integration-agent
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: 契约 §5 已加别名口径：GRAPH_API_UNREACHABLE(代码)==GRAPH_UNREACHABLE(契约)，调用方按任一名称匹配等价；不动已验收代码
+  acceptance:
+  - 契约/代码名对齐，新增调用方匹配不失败
+  evidence: docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+  blocker: ''
+  artifacts:
+  - docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+
+- id: T-W2-D10
+  title: W2 POLICY_INVALID 码依赖来源（P6-BACKLOG #6）
+  parent: W2
+  loop: R2-L11
+  owner: python-engineer
+  tier: low
+  model: DeepSeek-V4.1-flash
+  depends_on: []
+  state: VERIFIED
+  next_action: 契约 §5 已明确 POLICY_INVALID 依赖参数来源：服务端配置非法→500，若 policy 进请求体须改回 400；代码 ERROR_HTTP 注释已标记改表点
+  acceptance:
+  - 请求体非法值返回 400，服务端默认值仍 500
+  evidence: docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+  blocker: ''
+  artifacts:
+  - docs/design/doc2md-incremental-graphrag/02-CONTRACTS.md
+
+- id: T-W2-C3
+  title: W2 图片 VLM 理解（Review A-5，可选）
+  parent: W2
+  loop: R2-L12
+  owner: algorithm-owner
+  tier: mid
+  model: DeepSeek-V4-Pro
+  depends_on: []
+  state: TODO
+  next_action: product-owner 2026-11-23 裁定「本轮不启动」（图片识别是加分项，非当前质量收敛必需，延后单独做）；本任务保留 TODO 不置 VERIFIED，延后批次另行排期
+  acceptance: []
+  evidence: ''
+  blocker: 'product-owner 已裁定本轮不启动(延后)；重新启动需 Owner 再次排期'
   artifacts: []

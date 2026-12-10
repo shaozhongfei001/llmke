@@ -1,0 +1,93 @@
+{
+  "schema": "llmke.stability.v1",
+  "queries": 10,
+  "top1_ratio": 0.8,
+  "ordered_mean": 0.68,
+  "overlap_mean": 0.7762,
+  "top1_min": 0.9,
+  "verdict": "REVIEW",
+  "per_query": [
+    {
+      "query": "单户最高授信额度是多少",
+      "top1": 1,
+      "ordered": 0.8,
+      "overlap": 0.6667,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "北方重工配件厂的信用评级是什么",
+      "top1": 1,
+      "ordered": 0.8,
+      "overlap": 0.6667,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "流动资金贷款期限最长多久",
+      "top1": 1,
+      "ordered": 0.6,
+      "overlap": 1.0,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "放款需要几个工作日",
+      "top1": 0,
+      "ordered": 0.4,
+      "overlap": 0.6667,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "适用对象是谁",
+      "top1": 0,
+      "ordered": 0.4,
+      "overlap": 0.6667,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "重点支持哪些产业链",
+      "top1": 1,
+      "ordered": 0.8,
+      "overlap": 0.6667,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "办理流程有哪些环节",
+      "top1": 1,
+      "ordered": 1.0,
+      "overlap": 1.0,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "文件编号是什么",
+      "top1": 1,
+      "ordered": 0.6,
+      "overlap": 1.0,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "担保方式有哪些",
+      "top1": 1,
+      "ordered": 0.4,
+      "overlap": 0.4286,
+      "len_a": 5,
+      "len_b": 5
+    },
+    {
+      "query": "贷款用途是什么",
+      "top1": 1,
+      "ordered": 1.0,
+      "overlap": 1.0,
+      "len_a": 5,
+      "len_b": 5
+    }
+  ],
+  "old_snapshot": "/home/szf/data/dev/llmke-runtime/data/graph-root/kb_9/snapshot-20261106214944-511715-g0",
+  "new_snapshot": "/home/szf/data/dev/llmke-runtime/data/graph-root/kb_9/snapshot-20261107212905-365431-g0"
+}

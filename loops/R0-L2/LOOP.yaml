@@ -1,0 +1,52 @@
+schema_version: 2
+baseline_version: 1.1.1
+loop_id: R0-L2
+kind: diagnostic
+objective:
+- T-W0-A3 块身份稳定化：把四处 pk 种子从 chunk|index|file_id|seq|sha1(text) 改为纯结构 chunk|index|file_id|seq，实现块身份与内容哈希分离（改内容不换 id、同文异源不合并）
+- chunk 新增 content_hash=sha256(text) 独立追踪内容变化；对齐合同 HR-01/02
+- 补反例测试证明「去内容哈希」与「保留 file_id」两个方向，防止断言空转
+scope:
+  write_paths:
+  - services/rag-alg/index_data_service/rag_projection
+  - services/rag-alg/alg_doc_parse_service/server
+  - services/rag-alg/index_data_service/index_fulltext_service
+  - services/rag-alg/index_data_service/index_vector_service
+  - tests
+  - docs
+  - loops
+  forbidden:
+  - 手改 generated
+  - 直接修改验收状态
+  - 无批准的生产数据变更
+  - 不执行实际迁移（影子双写由 T-W2-D4 承接）
+required_blockers: []
+reuse_assets: []
+implementation_principals:
+- algorithm-owner
+tech_lead_principal: tech-lead
+allowed_holders:
+- algorithm-owner
+- data-owner
+- python-engineer
+- tech-lead
+- qa-external
+gates:
+- id: baseline_check_gate
+  catalog_id: baseline.check
+  type: dev_self_check
+  argv:
+  - make
+  - baseline-check
+  required_checks:
+  - frozen_control_hashes
+  depends_on: []
+  timeout_seconds: 600
+repair_policy:
+  max_iterations_per_gate: 3
+  on_exhausted: STOP; retain failures, TL approves revised wave/new loop; never manually
+    reset attempts
+exit_criteria:
+- 四处 pk 种子同步改动 + content_hash 落地
+- 反例测试通过（test_rag_projection 16 / mapping 8 / projection_read 4）
+- TASKS.yaml T-W0-A3 置 VERIFIED 附 evidence 路径

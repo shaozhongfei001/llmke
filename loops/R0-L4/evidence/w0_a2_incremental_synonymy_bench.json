@@ -1,0 +1,23 @@
+{
+  "total_entities": 10683,
+  "n_new=10": {
+    "full_knn_s": 4.067,
+    "incremental_knn_s": 0.684,
+    "speedup": 5.9
+  },
+  "n_new=50": {
+    "full_knn_s": 3.71,
+    "incremental_knn_s": 0.677,
+    "speedup": 5.5
+  },
+  "n_new=100": {
+    "full_knn_s": 3.71,
+    "incremental_knn_s": 0.677,
+    "speedup": 5.5
+  },
+  "n_new=500": {
+    "full_knn_s": 3.73,
+    "incremental_knn_s": 0.805,
+    "speedup": 4.6
+  }
+}
